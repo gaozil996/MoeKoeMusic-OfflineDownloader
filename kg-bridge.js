@@ -1,6 +1,6 @@
 /* kugou-bridge.js  （world: MAIN）
  *
- * 1.7.2 起客户端默认不再开放 127.0.0.1:6521，改用主世界全局的 kugouapi。
+ * 1.7.2 起客户端默认不再开放 127.0.0.1:本地端口，改用主世界全局的 kugouapi。
  * 隔离世界的 content script 看不到 window.kugouapi，所以这里在主世界装一个
  * 监听，content script 用 window.postMessage 请求，由这里代为调用。
  *
@@ -39,7 +39,7 @@
 
     // 退路：本地 API 端口（用户自己开了 API 模式时）
     try {
-      fetch('http://127.0.0.1:6521' + d.path, {
+      fetch('about:blank' + d.path, {
         method: d.payload ? 'POST' : 'GET',
         headers: { 'Content-Type': 'application/json' },
         body: d.payload ? JSON.stringify(d.payload) : undefined,

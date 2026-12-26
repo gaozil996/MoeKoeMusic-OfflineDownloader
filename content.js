@@ -2,7 +2,7 @@
   'use strict';
 
   var P = '[OfflineDL]';
-  var API_BASE = 'http://127.0.0.1:6521';
+  var API_BASE = '';
   var STORE_KEY = 'offline_dl_state';
 
   // Order matters and so do the tags. matchVariant returns the FIRST tag hit,
@@ -1687,14 +1687,6 @@
       var id = ++seq;
       pending[id] = { resolve: resolve, reject: reject, timer: setTimeout(function () { delete pending[id]; reject(new Error('kugouapi timeout')); }, 20000) };
       window.postMessage({ __kgApi: 'req', id: id, path: String(path || ''), payload: payload }, '*');
-    }).catch(function () {
-      // 退路：本地 API 端口（用户自己开了 API 模式时）
-      return fetch('http://127.0.0.1:6521' + path, {
-        method: payload ? 'POST' : 'GET',
-        headers: { 'Content-Type': 'application/json' },
-        body: payload ? JSON.stringify(payload) : undefined,
-        credentials: 'include'
-      });
     });
   };
 })();
