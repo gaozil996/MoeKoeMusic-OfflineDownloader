@@ -2,13 +2,13 @@
   "manifest_version": 3,
   "name": "离线下载器",
   "plugin_id": "offline-downloader",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "离线下载器，单曲与歌单批量下载，四档音质，直接写盘不弹保存框，保存目录可改。已适配 1.7.2+ 内置 API。",
   "moekoe": true,
   "minversion": "1.7.2",
   "author": {
-    "name": "SHIYI",
-    "url": "https://github.com/MoeKoeMusic/MoeKoeMusic"
+    "name": "gaozil996",
+    "url": "https://github.com/gaozil996"
   },
   "permissions": [
     "storage"
