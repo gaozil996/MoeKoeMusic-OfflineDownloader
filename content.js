@@ -91,16 +91,25 @@
   }
 
   async function apiGet(path, params) {
-    var url = new URL(path, getApiBase());
     params = params || {};
-    Object.keys(params).forEach(function (k) {
-      if (params[k] !== undefined && params[k] !== null && params[k] !== '') url.searchParams.set(k, params[k]);
-    });
-    var resp = await fetch(url.toString(), {
-      method: 'GET',
-      headers: Object.assign({ 'Content-Type': 'application/json' }, getAuthHeaders()),
-      credentials: 'include'
-    });
+    var qs = Object.keys(params).filter(function (k) {
+      return params[k] !== undefined && params[k] !== null && params[k] !== '';
+    }).map(function (k) { return k + '=' + encodeURIComponent(params[k]); }).join('&');
+    var full = path + (qs ? (path.indexOf('?') >= 0 ? '&' : '?') + qs : '');
+    var resp;
+    if (window.__kgFetch) {
+      resp = await window.__kgFetch(full);
+    } else {
+      var url = new URL(path, getApiBase());
+      Object.keys(params).forEach(function (k) {
+        if (params[k] !== undefined && params[k] !== null && params[k] !== '') url.searchParams.set(k, params[k]);
+      });
+      resp = await fetch(url.toString(), {
+        method: 'GET',
+        headers: Object.assign({ 'Content-Type': 'application/json' }, getAuthHeaders()),
+        credentials: 'include'
+      });
+    }
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     return resp.json();
   }
@@ -769,7 +778,9 @@
 
   function isMainPlayer() {
     var h = (location.hash || '').toLowerCase();
-    if (h.indexOf('#/lyrics') === 0 || h.indexOf('#/mv') === 0 || h.indexOf('#/video') === 0 || h.indexOf('#/share') === 0) {
+    // 桌面歌词窗的 hash 是裸 #lyrics，不是 #/lyrics，必须一并排除（这里只靠 hash，时序稳定）
+    if (h.indexOf('lyrics') >= 0 || h.indexOf('/mv') >= 0 || h.indexOf('/video') >= 0 ||
+        h.indexOf('#/share') === 0) {
       return false;
     }
     return true;
@@ -1644,3 +1655,47 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();
 })();
+
+
+/* ---- 1.7.4 适配：kgFetch（通过主世界桥接调用 kugouapi.request）---- */
+(function () {
+  if (window.__kgFetch) return;
+  var seq = 0, pending = {};
+  window.addEventListener('message', function (ev) {
+    var d = ev.data;
+    if (!d || typeof d.__kgApiRes !== 'number') return;
+    var p = pending[d.__kgApiRes];
+    if (!p) return;
+    delete pending[d.__kgApiRes]; clearTimeout(p.timer);
+    if (!d.ok) { p.reject(new Error(d.error || 'kugouapi failed')); return; }
+    var body = d.body;
+    p.resolve({
+      ok: d.status >= 200 && d.status < 300, status: d.status,
+      json: function () { return Promise.resolve(body); },
+      text: function () { return Promise.resolve(typeof body === 'string' ? body : JSON.stringify(body)); }
+    });
+  }, false);
+  window.__kgFetch = function (path, payload) {
+    try {
+      var s = JSON.parse(localStorage.getItem('settings') || '{}');
+      var c = (s.apiBaseUrl || '').toString().trim().replace(/\/+$/, '');
+      if (c && /^https?:\/\//.test(c)) {
+        return fetch(c + path, { method: payload ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json' }, body: payload ? JSON.stringify(payload) : undefined, credentials: 'include' });
+      }
+    } catch (e) {}
+    return new Promise(function (resolve, reject) {
+      var id = ++seq;
+      pending[id] = { resolve: resolve, reject: reject, timer: setTimeout(function () { delete pending[id]; reject(new Error('kugouapi timeout')); }, 20000) };
+      window.postMessage({ __kgApi: 'req', id: id, path: String(path || ''), payload: payload }, '*');
+    }).catch(function () {
+      // 退路：本地 API 端口（用户自己开了 API 模式时）
+      return fetch('http://127.0.0.1:6521' + path, {
+        method: payload ? 'POST' : 'GET',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload ? JSON.stringify(payload) : undefined,
+        credentials: 'include'
+      });
+    });
+  };
+})();
+

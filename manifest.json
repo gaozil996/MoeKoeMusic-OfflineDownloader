@@ -2,10 +2,10 @@
   "manifest_version": 3,
   "name": "离线下载器",
   "plugin_id": "offline-downloader",
-  "version": "1.1.0",
-  "description": "离线下载器：单曲下载 + 歌单批量下载。走本地 API 取流，支持 标准/高品/无损/Hi-Res 四档音质；通过插件自带本地程序直接写入 D:\\MoeKoeMusic，不弹保存框，存完离线可播。",
+  "version": "1.2.0",
+  "description": "离线下载器，单曲与歌单批量下载，四档音质，直接写盘不弹保存框，保存目录可改。已适配 1.7.2+ 内置 API。",
   "moekoe": true,
-  "minversion": "1.7.0",
+  "minversion": "1.7.2",
   "author": {
     "name": "SHIYI",
     "url": "https://github.com/MoeKoeMusic/MoeKoeMusic"
@@ -34,6 +34,16 @@
       ],
       "css": [
         "styles.css"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "file:///*"
+      ],
+      "world": "MAIN",
+      "js": [
+        "kg-bridge.js"
       ],
       "run_at": "document_start"
     }
