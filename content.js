@@ -44,8 +44,12 @@
     fails: [],
     failHashes: [],
     blockedCount: 0,
-    skipped: 0
+    skipped: 0,
+    loadedKey: ''
   };
+  var pullSeq = 0;
+  var markSeq = 0;
+  var diskSeq = 0;
 
   function loadState() {
     try {
@@ -624,6 +628,7 @@
     for (var off = 0; off < names.length; off += CHECK_BATCH) {
       chunks.push(names.slice(off, off + CHECK_BATCH));
     }
+    var mySeq = ++diskSeq;
     onDiskBusy = (async function () {
       var set = {};
       try {
@@ -640,9 +645,11 @@
           }
         }
       } catch (e) { /* host unreachable: treat everything as not present */ }
-      onDisk = set;
-      onDiskBusy = null;
-      return onDisk;
+      if (mySeq === diskSeq) {
+        onDisk = set;
+        onDiskBusy = null;
+      }
+      return set;
     })();
     return onDiskBusy;
   }
@@ -748,13 +755,13 @@
     return all;
   }
 
-  async function fetchPlaylistSongs() {
+  async function fetchPlaylistSongs(listid, gcid) {
     var ids = [];
-    var guess = guessGcid(batch.listid);
-    if (batch.gcid) ids.push(String(batch.gcid));
-    if (guess && String(guess) !== String(batch.gcid)) ids.push(String(guess));
-    if (batch.listid && String(batch.listid) !== String(batch.gcid) && String(batch.listid) !== String(guess)) {
-      ids.push(String(batch.listid));
+    var guess = guessGcid(listid);
+    if (gcid) ids.push(String(gcid));
+    if (guess && String(guess) !== String(gcid)) ids.push(String(guess));
+    if (listid && String(listid) !== String(gcid) && String(listid) !== String(guess)) {
+      ids.push(String(listid));
     }
     if (!ids.length) throw new Error('没有可用的歌单 id');
 
@@ -763,9 +770,8 @@
       try {
         var songs = await fetchSongsById(ids[i]);
         if (songs.length) {
-          batch.gcid = ids[i];
           log('歌单曲目拉取成功，id=', ids[i], '共', songs.length, '首');
-          return songs;
+          return { songs: songs, gcid: ids[i] };
         }
       } catch (e) {
         lastErr = e;
@@ -973,13 +979,13 @@
     html += '<div class="odl-row"><button class="odl-mini" id="odl-pl-refresh">识别当前页</button>' +
       '<button class="odl-mini" id="odl-pl-mine">我的歌单</button>' +
       '<select class="odl-select" id="odl-pl-select"><option value="">— 选择歌单 —</option></select></div>';
-    html += '<div class="odl-row"><button class="odl-mini" id="odl-pl-fetch">拉取歌曲</button>' +
+    html += '<div class="odl-row">' +
       '<button class="odl-mini" id="odl-sel-all">全选</button>' +
       '<button class="odl-mini" id="odl-sel-none">清空</button>' +
       '<span class="odl-count" id="odl-count">0 首</span></div>';
     html += '<div class="odl-row"><label class="odl-check"><input type="checkbox" id="odl-skip" checked>' +
       '跳过目录里已有的同名文件（取消勾选＝重新下载，可用来换音质）</label></div>';
-    html += '<div class="odl-list" id="odl-list"><div class="odl-empty">尚未拉取歌曲</div></div>';
+    html += '<div class="odl-list" id="odl-list"><div class="odl-empty">正在等待歌单</div></div>';
     html += '<div class="odl-label">音质</div><div class="odl-qualities">';
     for (var q = 0; q < QUALITIES.length; q++) {
       html += '<button class="odl-q odl-q2" data-q="' + QUALITIES[q].id + '">' + QUALITIES[q].label + '</button>';
@@ -1042,7 +1048,7 @@
 
     panel.querySelector('#odl-pl-refresh').addEventListener('click', function (e) {
       e.preventDefault(); e.stopPropagation();
-      refreshContext();
+      refreshContext(true);
     });
 
     panel.querySelector('#odl-pl-mine').addEventListener('click', async function (e) {
@@ -1053,14 +1059,15 @@
     panel.querySelector('#odl-pl-select').addEventListener('change', function (e) {
       var opt = e.target.selectedOptions[0];
       if (!opt || !opt.value) return;
+      if (batch.running) {
+        setStatus('正在下载，先停止再切换歌单', 'err', 'odl-status2');
+        updateDetect();
+        return;
+      }
       batch.listid = opt.value;
       batch.gcid = opt.getAttribute('data-gcid') || '';
       batch.listName = opt.textContent;
       updateDetect();
-    });
-
-    panel.querySelector('#odl-pl-fetch').addEventListener('click', function (e) {
-      e.preventDefault(); e.stopPropagation();
       pullPlaylist();
     });
 
@@ -1173,23 +1180,45 @@
     });
   }
 
-  function refreshContext() {
+  function playlistContextKey() {
+    return String(batch.listid || '') + '|' + String(batch.gcid || '');
+  }
+
+  function autoPullIfNeeded(force) {
+    if (!batch.listid && !batch.gcid) return false;
+    if (batch.running) return false;
+    if (!force && batch.loadedKey === playlistContextKey() && batch.songs.length) return false;
+    pullPlaylist();
+    return true;
+  }
+
+  function refreshContext(forcePull) {
     renderSong();
+    var panel = document.getElementById('odl-panel');
+    var activeBatch = !!(panel && !panel.classList.contains('odl-hidden') && ui.mode === 'batch');
     var r = detectRoute();
     if (r.isPlaylistDetail) {
       var lid = r.params.listid || '';
       var gid = r.params.global_collection_id || r.params.list_create_gid || '';
       if (!gid && lid) gid = batch.playlistMap[String(lid)] || '';
       if (lid || gid) {
-        batch.listid = String(lid || '');
-        batch.gcid = String(gid || '');
-        if (!batch.listName) batch.listName = '当前打开的歌单';
+        var nextId = String(lid || '');
+        var nextGid = String(gid || '');
+        var switched = batch.listid !== nextId || batch.gcid !== nextGid;
+        batch.listid = nextId;
+        batch.gcid = nextGid;
+        if (switched || !batch.listName) batch.listName = '当前打开的歌单';
         updateDetect();
-        setStatus('检测到歌单，点「拉取歌曲」加载列表', '', 'odl-status2');
+        if (activeBatch) {
+          autoPullIfNeeded(!!forcePull);
+        } else {
+          setStatus('检测到歌单，进入歌单批量会自动加载', '', 'odl-status2');
+        }
         return;
       }
     }
     updateDetect();
+    if (activeBatch && (batch.listid || batch.gcid)) autoPullIfNeeded(!!forcePull);
   }
 
   async function loadMyPlaylists() {
@@ -1198,7 +1227,6 @@
       var list = await fetchMyPlaylists();
       var sel = document.getElementById('odl-pl-select');
       if (!sel) return;
-      var keep = sel.value;
       sel.innerHTML = '<option value="">— 选择歌单 (' + list.length + ') —</option>';
       list.forEach(function (p) {
         var o = document.createElement('option');
@@ -1208,8 +1236,9 @@
         if (String(p.listid) === String(batch.listid)) o.selected = true;
         sel.appendChild(o);
       });
-      if (keep) sel.value = keep;
+      updateDetect();
       setStatus('共 ' + list.length + ' 个歌单', 'ok', 'odl-status2');
+      autoPullIfNeeded(false);
     } catch (e) {
       warn(e.message);
       setStatus('歌单列表失败：' + e.message, 'err', 'odl-status2');
@@ -1217,15 +1246,24 @@
   }
 
   async function pullPlaylist() {
+    if (batch.running) {
+      setStatus('正在下载，先停止再切换歌单', 'err', 'odl-status2');
+      return;
+    }
     if (!batch.listid && !batch.gcid) {
       setStatus('先识别或选择一个歌单', 'err', 'odl-status2');
       return;
     }
-    var btn = document.getElementById('odl-pl-fetch');
-    if (btn) btn.disabled = true;
+    var ctxList = String(batch.listid || '');
+    var ctxGcid = String(batch.gcid || '');
+    var mySeq = ++pullSeq;
     setStatus('拉取歌单歌曲…', '', 'odl-status2');
     try {
-      var songs = await fetchPlaylistSongs();
+      var res = await fetchPlaylistSongs(ctxList, ctxGcid);
+      if (mySeq !== pullSeq) return;
+      if (ctxList !== String(batch.listid || '') || ctxGcid !== String(batch.gcid || '')) return;
+      var songs = res.songs;
+      batch.gcid = String(res.gcid || ctxGcid);
       batch.songs = songs.map(function (raw) {
         var s = songInfo(raw);
         return { hash: s.hash, name: nameTitle(s.title, s.artist), author: s.artist, cover: s.img, goods: s.goods || [] };
@@ -1244,6 +1282,8 @@
       batch.saved = {};
       batch.shielded = shielded.length;
       batch.songs.forEach(function (s) { batch.selected[s.hash] = true; });
+      batch.loadedKey = playlistContextKey();
+      updateDetect();
       renderList();
       updateCount();
       setStatus('拉取完成：' + batch.songs.length + ' 首可下载' +
@@ -1254,10 +1294,10 @@
       // Marking writes the final status line, so let it run last.
       await markSaved();
     } catch (e) {
+      if (mySeq !== pullSeq) return;
+      if (ctxList !== String(batch.listid || '') || ctxGcid !== String(batch.gcid || '')) return;
       warn('拉取失败', e.message);
       setStatus('拉取失败：' + e.message, 'err', 'odl-status2');
-    } finally {
-      if (btn) btn.disabled = false;
     }
   }
 
@@ -1265,7 +1305,7 @@
     var box = document.getElementById('odl-list');
     if (!box) return;
     if (!batch.songs.length) {
-      box.innerHTML = '<div class="odl-empty">尚未拉取歌曲</div>';
+      box.innerHTML = '<div class="odl-empty">正在等待歌单</div>';
       return;
     }
     var keepTop = box.scrollTop;
@@ -1340,20 +1380,24 @@
   // Runs after a pull, after a quality change (the container changes with it)
   // and after a batch, so the marks always match what is actually on disk.
   async function markSaved() {
-    if (!batch.songs.length || batch.marking) return;
+    if (!batch.songs.length) return;
+    var songs = batch.songs.slice();
+    var myMark = ++markSeq;
     var st = await nhStatus();
+    if (myMark !== markSeq) return;
     if (!st) { setStatus('本地程序未就绪，无法标记已下载', 'err', 'odl-status2'); return; }
 
     batch.marking = true;
     var found = 0;
-    var set = await refreshOnDisk(batch.songs);
+    var set = await refreshOnDisk(songs);
+    if (myMark !== markSeq) return;
+    batch.marking = false;
     if (!set) {
-      batch.marking = false;
       setStatus('本地程序未就绪，无法读取下载目录', 'err', 'odl-status2');
       return;
     }
-    for (var i = 0; i < batch.songs.length; i++) {
-      var s = batch.songs[i];
+    for (var i = 0; i < songs.length; i++) {
+      var s = songs[i];
       var haveNow = inDirIndex(set, s);
       if (haveNow) { batch.saved[s.hash] = true; found++; }
       else delete batch.saved[s.hash];
@@ -1361,12 +1405,11 @@
       if (haveNow) plMarks[mk] = true;
       else delete plMarks[mk];
     }
-    batch.marking = false;
     queuePlaylistPaint();
     renderList();
     updateCount();
     if (batch.failHashes.length) renderFails();
-    setStatus('拉取完成：' + batch.songs.length + ' 首可下载' +
+    setStatus('拉取完成：' + songs.length + ' 首可下载' +
       (batch.shielded ? '（' + batch.shielded + ' 首已被酷狗屏蔽，无法下载）' : '') +
       '，其中 ' + found + ' 首已在目录里', batch.shielded ? 'err' : 'ok', 'odl-status2');
   }
@@ -1464,7 +1507,7 @@
       ? batch.songs.filter(function (s) { return onlyHashes.indexOf(s.hash) >= 0; })
       : selectedSongs();
     if (!list.length) {
-      setStatus(onlyHashes ? '没有待重试的曲目' : '先拉取歌曲并勾选要下载的', 'err', 'odl-status2');
+      setStatus(onlyHashes ? '没有待重试的曲目' : '先选择歌单并勾选要下载的', 'err', 'odl-status2');
       return;
     }
 
