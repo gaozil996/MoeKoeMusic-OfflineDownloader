@@ -19,6 +19,11 @@
   function log() { console.log.apply(console, [P].concat([].slice.call(arguments))); }
   function warn() { console.warn.apply(console, [P].concat([].slice.call(arguments))); }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
+    return (n / 1048576).toFixed(1) + ' MB';
+  }
 
   var ui = { mode: 'single', quality: 'flac' };
   var batch = {
@@ -448,7 +453,8 @@
     var mb = (rec / 1048576).toFixed(2);
     var totalTxt = tot ? (' / ' + (tot / 1048576).toFixed(1) + ' MB') : ' MB';
     if (txt) {
-      txt.textContent = '已完成 ' + batch.done + ' / ' + batch.total + ' 首 · 并行 ' + keys.length + ' 首 · ' + mb + totalTxt
+      txt.textContent = '已完成 ' + batch.done + ' / ' + batch.total + ' 首 · 并行 ' + keys.length + ' 首 · 累计 ' + fmtBytes(batch.bytes + rec)
+        + ' · 当前 ' + (rec / 1048576).toFixed(1) + totalTxt
         + (batch.skipped ? ' · 跳过 ' + batch.skipped : '')
         + (batch.fails.length ? ' · 失败 ' + batch.fails.length : '');
     }
@@ -1262,6 +1268,7 @@
       box.innerHTML = '<div class="odl-empty">尚未拉取歌曲</div>';
       return;
     }
+    var keepTop = box.scrollTop;
     var html = '';
     batch.songs.forEach(function (s, i) {
       var on = !!batch.selected[s.hash];
@@ -1275,6 +1282,7 @@
         '</label>';
     });
     box.innerHTML = html;
+    box.scrollTop = keepTop;
 
     box.querySelectorAll('.odl-item').forEach(function (el) {
       el.addEventListener('click', function (e) {
@@ -1288,6 +1296,41 @@
         updateCount();
       });
     });
+  }
+
+  // A single source of truth for「这首歌在列表里已经下好了」:
+  // panel row, batch.saved and the playlist page's mark table all go through
+  // here so none of them can drift while a batch is running.
+  function songBadgeKey(song) {
+    var author = song.author || song.artist || '';
+    var title = song.name || song.title || '';
+    return plKey(nameTitle(title, author), author);
+  }
+
+  function markRowSavedLive(hash) {
+    var box = document.getElementById('odl-list');
+    if (!box) return;
+    var items = box.querySelectorAll('.odl-item');
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].getAttribute('data-hash') !== String(hash)) continue;
+      items[i].classList.add('have');
+      if (!items[i].querySelector('.odl-badge')) {
+        var badge = document.createElement('span');
+        badge.className = 'odl-badge';
+        badge.textContent = '已下载';
+        var artist = items[i].querySelector('.odl-item-artist');
+        if (artist && artist.parentNode) artist.parentNode.insertBefore(badge, artist);
+        else items[i].appendChild(badge);
+      }
+      return;
+    }
+  }
+
+  function setSongMark(song, have) {
+    var key = songBadgeKey(song);
+    if (have) plMarks[key] = true;
+    else delete plMarks[key];
+    queuePlaylistPaint();
   }
 
   // Ask the host which of these songs are already sitting in the target
@@ -1311,10 +1354,15 @@
     }
     for (var i = 0; i < batch.songs.length; i++) {
       var s = batch.songs[i];
-      if (inDirIndex(set, s)) { batch.saved[s.hash] = true; found++; }
+      var haveNow = inDirIndex(set, s);
+      if (haveNow) { batch.saved[s.hash] = true; found++; }
       else delete batch.saved[s.hash];
+      var mk = songBadgeKey(s);
+      if (haveNow) plMarks[mk] = true;
+      else delete plMarks[mk];
     }
     batch.marking = false;
+    queuePlaylistPaint();
     renderList();
     updateCount();
     if (batch.failHashes.length) renderFails();
@@ -1388,6 +1436,18 @@
           window.__odlLocalIndex({ hash: s.hash, name: s.title, author: s.artist }, fname);
         }
       } catch (e2) {}
+      var matched = null;
+      for (var mi = 0; mi < batch.songs.length; mi++) {
+        if (batch.songs[mi].hash === s.hash) { matched = batch.songs[mi]; break; }
+      }
+      if (matched) {
+        batch.saved[matched.hash] = true;
+        markRowSavedLive(matched.hash);
+        setSongMark(matched, true);
+      } else {
+        setSongMark({ author: s.artist, name: s.title }, true);
+      }
+      onDisk[sanitize(s.artist + ' - ' + nameTitle(s.title, s.artist)).toLowerCase()] = true;
       setStatus('完成：' + res.path + '（' + (res.bytes / 1048576).toFixed(2) + ' MB · ' + r.quality + '）', 'ok');
       log('单曲下载完成', res.path, res.bytes);
     } catch (e) {
@@ -1408,6 +1468,14 @@
       return;
     }
 
+    var goBtn = document.getElementById('odl-go-batch');
+    var stopBtn = document.getElementById('odl-stop');
+    var stHost = await nhStatus();
+    if (!stHost) {
+      setStatus('本地程序未启动，无法下载', 'err', 'odl-status2');
+      return;
+    }
+
     batch.running = true;
     batch.stopFlag = false;
     batch.total = list.length;
@@ -1418,17 +1486,31 @@
     batch.failHashes = [];
     batch.blockedCount = 0;
 
-    var goBtn = document.getElementById('odl-go-batch');
-    var stopBtn = document.getElementById('odl-stop');
     if (goBtn) { goBtn.disabled = true; goBtn.textContent = '下载中…'; }
     if (stopBtn) stopBtn.classList.remove('odl-hidden');
     updateProgress();
     renderFails();
-    setStatus('批量下载开始（' + ui.quality + '）', '', 'odl-status2');
+    setStatus('正在核对目录状态…', '', 'odl-status2');
 
-    if (skipExisting) {
-      await refreshOnDisk(list);
+    // Reconcile EVERY row with disk before progress starts. Previously the
+    // panel kept stale 已下载 marks from the pull and the playlist page kept
+    // an even older cached mark table, so counts and badges disagreed.
+    var diskSet = await refreshOnDisk(batch.songs);
+    var markedBefore = 0;
+    for (var bi = 0; bi < batch.songs.length; bi++) {
+      var bs = batch.songs[bi];
+      var haveDisk = inDirIndex(diskSet, bs);
+      if (haveDisk) { batch.saved[bs.hash] = true; markedBefore++; }
+      else delete batch.saved[bs.hash];
+      var mk = songBadgeKey(bs);
+      if (haveDisk) plMarks[mk] = true;
+      else delete plMarks[mk];
     }
+    queuePlaylistPaint();
+    renderList();
+    updateCount();
+    log('批量开始，目录中已有', markedBefore, '首');
+
     var cursor = 0;
     var BATCH_WORKERS = 4;
     function batchStatus() {
@@ -1446,6 +1528,9 @@
         if (skipExisting && inDirIndex(onDisk, s)) {
           batch.skipped++;
           batch.done++;
+          batch.saved[s.hash] = true;
+          markRowSavedLive(s.hash);
+          setSongMark(s, true);
           updateProgress();
           renderLiveProgress();
           batchStatus();
@@ -1459,10 +1544,12 @@
           var res = await saveViaHost(r.url, fname, s.hash);
           if (!res || !res.ok) throw new Error(res && res.msg ? res.msg : '本地程序写入失败');
           batch.bytes += res.bytes;
-          // A track that just landed is on disk now; mark it so the row flips
-          // as soon as the run finishes instead of staying unmarked.
+          // Flip the panel row and the playlist badge the moment this file
+          // lands instead of waiting for the whole batch to finish.
           batch.saved[s.hash] = true;
           onDisk[sanitize(s.author + ' - ' + nameTitle(s.name, s.author)).toLowerCase()] = true;
+          markRowSavedLive(s.hash);
+          setSongMark(s, true);
           try {
             if (window.__odlLocalIndex) {
               window.__odlLocalIndex({ hash: s.hash, name: s.name, author: s.author }, fname);
@@ -1490,20 +1577,38 @@
     await Promise.all(workers);
 
     batch.running = false;
-    // Freshly written files belong in the cached index, otherwise a second run
-    // would report tracks it just saved as missing.
-    onDisk = {};
-    if (goBtn) { goBtn.disabled = false; updateCount(); }
+    if (goBtn) goBtn.disabled = false;
     if (stopBtn) stopBtn.classList.add('odl-hidden');
+
+    // One final disk-backed reconcile so progress, panel badges and the
+    // playlist page badges end on the exact same truth.
+    var finalSet = await refreshOnDisk(batch.songs);
+    var savedCount = 0;
+    for (var ri = 0; ri < batch.songs.length; ri++) {
+      var rs = batch.songs[ri];
+      var rh = inDirIndex(finalSet, rs);
+      if (rh) { batch.saved[rs.hash] = true; savedCount++; }
+      else delete batch.saved[rs.hash];
+      var rk = songBadgeKey(rs);
+      if (rh) plMarks[rk] = true;
+      else delete plMarks[rk];
+    }
+    queuePlaylistPaint();
+    updateCount();
+    renderList();
+    updateProgress();
+    renderFails();
 
     if (!batch.stopFlag) {
       var msg = '全部完成：' + batch.done + ' 首 · ' + (batch.bytes / 1048576).toFixed(1) + ' MB';
       if (batch.skipped) msg += ' · 跳过已存在 ' + batch.skipped;
       if (batch.blockedCount) msg += ' · 无权限 ' + batch.blockedCount;
       if (batch.failHashes.length) msg += ' · 失败 ' + batch.failHashes.length;
+      msg += ' · 列表已标记 ' + savedCount + ' / ' + batch.songs.length;
       setStatus(msg, (batch.blockedCount || batch.failHashes.length) ? 'err' : 'ok', 'odl-status2');
     } else {
-      setStatus('已停止，完成 ' + batch.done + ' / ' + batch.total, 'err', 'odl-status2');
+      setStatus('已停止，完成 ' + batch.done + ' / ' + batch.total +
+        ' · 列表已标记 ' + savedCount + ' / ' + batch.songs.length, 'err', 'odl-status2');
     }
 
     // Keep the failures around across a restart. They are the only record of
@@ -1516,14 +1621,6 @@
         localStorage.removeItem('__odl_fail_hashes');
       }
     } catch (e) {}
-    updateProgress();
-    // Refresh once more now that running is false: during the loop the retry
-    // row is hidden on purpose, and without this it stayed hidden after the
-    // batch finished.
-    renderFails();
-    // Rows that were skipped because the file was already there, or that just
-    // finished downloading, now carry the mark.
-    renderList();
   }
 
   /* ============================================================
@@ -1548,6 +1645,19 @@
   var plMarks = {};        // normalised key -> true
   var plMarksListId = '';
   var plMarking = false;
+  var plPaintQueued = false;
+
+  // Coalesce every mark change into one paint per animation frame. Download
+  // workers can finish several songs in the same frame; repainting each time
+  // would churn DOM nodes on the playlist page for no reason.
+  function queuePlaylistPaint() {
+    if (plPaintQueued) return;
+    plPaintQueued = true;
+    requestAnimationFrame(function () {
+      plPaintQueued = false;
+      try { paintPlaylistMarks(); } catch (e) { warn('标记绘制失败', e.message); }
+    });
+  }
 
   // Normalise before comparing. The API's `name` often already carries the
   // artist ("金志文 - 远走高飞 (独唱版)") while the row's title attribute holds
@@ -1636,12 +1746,12 @@
       var marks = {};
       for (var k = 0; k < probe.length; k++) {
         if (inDirIndex(set, probe[k])) {
-          marks[plKey(plStripArtist(probe[k].title, probe[k].author), probe[k].author)] = true;
+          marks[songBadgeKey(probe[k])] = true;
         }
       }
       plMarks = marks;
       plMarksListId = sig;
-      paintPlaylistMarks();
+      queuePlaylistPaint();
     } catch (e) {
       // A failure here is not worth surfacing: the panel reports its own.
     } finally {
@@ -1692,25 +1802,9 @@
       localStorage.setItem('settings', JSON.stringify(S));
     } catch (e) {}
 
-    /* 观察器 + 定时器都要两件事：各自兜住异常、并且合并重扫。
-
-       歌单列表是虚拟滚动的，滚动一次就是几十次 DOM 变更。观察器是
-       subtree 全量监听，每来一次变更就全表重扫一遍 —— 滚动顺滑的时候
-       那是每帧一次。所以这里只置一个「待重扫」的标记，用 rAF 合并成
-       一帧最多扫一次，滚动照样跟手。
-    */
-    var markPending = false;
-    function scheduleMarkPaint() {
-      if (markPending) return;
-      markPending = true;
-      requestAnimationFrame(function () {
-        markPending = false;
-        try { paintPlaylistMarks(); } catch (e) { warn('标记绘制失败', e.message); }
-      });
-    }
-
+    /* 观察器 rAF 合并重扫：虚拟滚动一次会改几十个节点，每帧最多重扫一次。 */
     var obs = new MutationObserver(function () {
-      scheduleMarkPaint();
+      queuePlaylistPaint();
     });
     obs.observe(document.documentElement, { childList: true, subtree: true });
 

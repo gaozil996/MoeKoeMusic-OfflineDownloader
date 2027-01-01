@@ -570,3 +570,190 @@
 .odl-check:hover {
   color: #4a4a4a;
 }
+
+/* ============================================================
+   明暗主题适配
+   跟随 MoeKoe 的 html.dark 与主题变量，不再把浅色写死。
+   ============================================================ */
+.odl-panel {
+  --odl-bg: var(--mk-apple-surface-strong, rgba(255, 255, 255, .96));
+  --odl-text: var(--text-color, #333);
+  --odl-text-2: #6b6e78;
+  --odl-text-3: #8b8f99;
+  --odl-border: var(--border-color, rgba(0, 0, 0, .08));
+  --odl-border-soft: rgba(0, 0, 0, .06);
+  --odl-border-strong: rgba(0, 0, 0, .13);
+  --odl-soft: rgba(0, 0, 0, .045);
+  --odl-soft-2: rgba(0, 0, 0, .075);
+  --odl-hover: var(--hover-color, rgba(0, 0, 0, .05));
+  --odl-control-bg: rgba(255, 255, 255, .88);
+  --odl-list-bg: #ffffff;
+  --odl-accent: var(--color-primary, #ff4d8d);
+  --odl-accent-text: #d6233b;
+  --odl-accent-soft: rgba(250, 35, 59, .07);
+  --odl-accent-soft-2: rgba(250, 35, 59, .12);
+  --odl-accent-line: rgba(250, 35, 59, .42);
+  --odl-badge-bg: rgba(38, 166, 91, .12);
+  --odl-badge-text: #1f7a45;
+  --odl-ok-bg: rgba(40, 180, 90, .1);
+  --odl-ok-text: #1f8a49;
+  --odl-err-bg: rgba(215, 50, 50, .08);
+  --odl-err-text: #c93434;
+  --odl-disabled-bg: #d7d9df;
+  --odl-disabled-text: rgba(255, 255, 255, .86);
+  --odl-stop-bg: #e7e9ee;
+  --odl-stop-text: #2f323a;
+  --odl-shadow: 0 14px 42px rgba(15, 20, 35, .18);
+  --odl-cover-bg: #eceef3;
+  background: var(--odl-bg);
+  border: 1px solid var(--odl-border);
+  color: var(--odl-text);
+  box-shadow: var(--odl-shadow);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  color-scheme: light;
+  transition: background .18s ease, color .18s ease, border-color .18s ease, box-shadow .18s ease;
+}
+
+html.dark .odl-panel,
+body.dark .odl-panel,
+[data-theme="dark"] .odl-panel {
+  --odl-bg: var(--mk-apple-surface-strong, rgba(25, 26, 32, .95));
+  --odl-text-2: rgba(245, 245, 247, .64);
+  --odl-text-3: rgba(245, 245, 247, .44);
+  --odl-border-soft: rgba(255, 255, 255, .07);
+  --odl-border-strong: rgba(255, 255, 255, .16);
+  --odl-soft: rgba(255, 255, 255, .06);
+  --odl-soft-2: rgba(255, 255, 255, .11);
+  --odl-control-bg: rgba(255, 255, 255, .06);
+  --odl-list-bg: rgba(255, 255, 255, .028);
+  --odl-accent-text: #ff7a88;
+  --odl-accent-soft: rgba(250, 35, 59, .16);
+  --odl-accent-soft-2: rgba(250, 35, 59, .24);
+  --odl-accent-line: rgba(255, 122, 136, .55);
+  --odl-badge-bg: rgba(56, 189, 132, .18);
+  --odl-badge-text: #6ee7a8;
+  --odl-ok-bg: rgba(56, 189, 132, .16);
+  --odl-ok-text: #6ee7a8;
+  --odl-err-bg: rgba(255, 90, 90, .15);
+  --odl-err-text: #ff9292;
+  --odl-disabled-bg: rgba(255, 255, 255, .14);
+  --odl-disabled-text: rgba(245, 245, 247, .5);
+  --odl-stop-bg: rgba(255, 255, 255, .12);
+  --odl-stop-text: #f5f5f7;
+  --odl-shadow: 0 20px 55px rgba(0, 0, 0, .6);
+  --odl-cover-bg: rgba(255, 255, 255, .08);
+  background: var(--odl-bg);
+  border-color: var(--odl-border);
+  color: var(--odl-text);
+  box-shadow: var(--odl-shadow);
+  color-scheme: dark;
+}
+
+.odl-head { border-bottom-color: var(--odl-border); }
+.odl-title { color: var(--odl-accent-text); }
+.odl-title small { color: var(--odl-text-2); }
+.odl-close { color: var(--odl-text-2); }
+.odl-close:hover { background: var(--odl-soft); color: var(--odl-text); }
+.odl-song { background: var(--odl-accent-soft); }
+.odl-cover { background: var(--odl-cover-bg); }
+.odl-artist,
+.odl-label,
+.odl-empty,
+.odl-progress-txt,
+.odl-check { color: var(--odl-text-2); }
+.odl-label { letter-spacing: .5px; }
+
+.odl-q,
+.odl-tab,
+.odl-mini,
+.odl-select {
+  border-color: var(--odl-border-strong);
+  background: var(--odl-control-bg);
+  color: var(--odl-text);
+}
+.odl-q:hover,
+.odl-tab:hover,
+.odl-mini:hover { border-color: var(--odl-accent-line); color: var(--odl-accent-text); }
+.odl-q.odl-active,
+.odl-tab.odl-active,
+.odl-go {
+  border-color: var(--odl-accent);
+  background: var(--odl-accent);
+  color: #fff;
+}
+.odl-go:hover { opacity: .9; }
+.odl-go:disabled { background: var(--odl-disabled-bg); color: var(--odl-disabled-text); }
+
+.odl-status { background: var(--odl-soft); color: var(--odl-text-2); }
+.odl-status.odl-err,
+.odl-fail,
+.odl-host-flag { background: var(--odl-err-bg); color: var(--odl-err-text); }
+.odl-status.odl-ok,
+.odl-host-flag.odl-ok-flag { background: var(--odl-ok-bg); color: var(--odl-ok-text); }
+
+.odl-pl-detect { border-color: var(--odl-border-strong); color: var(--odl-text-2); }
+.odl-pl-detect.odl-detected { border-color: var(--odl-accent-line); background: var(--odl-accent-soft); color: var(--odl-accent-text); }
+.odl-count { color: var(--odl-accent-text); }
+
+.odl-list { background: var(--odl-list-bg); border-color: var(--odl-border); }
+.odl-item { border-bottom-color: var(--odl-border-soft); }
+.odl-item:hover { background: var(--odl-accent-soft); }
+.odl-item.on { background: var(--odl-accent-soft-2); }
+.odl-item input,
+.odl-check input { accent-color: var(--odl-accent); }
+.odl-idx { color: var(--odl-text-3); }
+.odl-item-name { color: var(--odl-text); }
+.odl-item.on .odl-item-name { color: var(--odl-accent-text); }
+.odl-item-artist { color: var(--odl-text-2); }
+.odl-item.have .odl-item-name,
+.odl-item.have.on .odl-item-name { color: var(--odl-text-3); font-weight: 400; }
+
+.odl-badge { background: var(--odl-badge-bg); color: var(--odl-badge-text); }
+.odl-item.on .odl-badge { background: var(--odl-badge-bg); }
+.odl-bar { background: var(--odl-soft-2); }
+.odl-bar-in { background: linear-gradient(90deg, #ff5a6c, var(--odl-accent)); }
+
+.odl-savedir { background: var(--odl-soft); color: var(--odl-text-2); }
+.odl-savedir b { color: var(--odl-accent-text); }
+.odl-stop { background: var(--odl-stop-bg); color: var(--odl-stop-text); }
+.odl-stop:hover { background: var(--odl-soft-2); }
+.odl-check:hover { color: var(--odl-text); }
+
+html.dark .odl-select option,
+body.dark .odl-select option,
+[data-theme="dark"] .odl-select option { background: #1f2026; color: #f5f5f7; }
+
+.odl-panel::-webkit-scrollbar,
+.odl-list::-webkit-scrollbar { width: 8px; height: 8px; }
+.odl-panel::-webkit-scrollbar-thumb,
+.odl-list::-webkit-scrollbar-thumb {
+  background: var(--odl-soft-2);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.odl-panel::-webkit-scrollbar-track,
+.odl-list::-webkit-scrollbar-track { background: transparent; }
+
+.odl-toggle {
+  color: var(--text-color, #b0b0b0);
+}
+.odl-toggle:hover {
+  background: var(--hover-color, rgba(0, 0, 0, .06));
+  color: var(--color-primary, #ff4d8d);
+}
+
+/* 歌单页徽标独立于面板，同样跟随明暗切换 */
+.odl-pl-have {
+  border-color: rgba(21, 122, 74, .42);
+  background: rgba(38, 166, 91, .12);
+  color: #157a4a;
+}
+html.dark .odl-pl-have,
+body.dark .odl-pl-have,
+[data-theme="dark"] .odl-pl-have {
+  border-color: rgba(56, 189, 132, .55);
+  background: rgba(56, 189, 132, .14);
+  color: #6ee7a8;
+}

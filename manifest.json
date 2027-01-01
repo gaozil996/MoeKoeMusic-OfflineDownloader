@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "离线下载器",
   "plugin_id": "offline-downloader",
-  "version": "1.3.0",
-  "description": "离线下载器，单曲与歌单批量下载，四档音质，直接写盘不弹保存框，保存目录可改。1.3.0 接入鉴权并改为本地回环 HTTP 并发下载，解析和写盘明显加速。",
+  "version": "1.3.1",
+  "description": "离线下载器，单曲与歌单批量下载，四档音质，直接写盘不弹保存框，保存目录可改。1.3.1 实时同步面板与歌单页的已下载状态，适配应用明暗主题。",
   "moekoe": true,
   "minversion": "1.7.2",
   "author": {
