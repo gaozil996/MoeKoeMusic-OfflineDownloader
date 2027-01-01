@@ -206,22 +206,6 @@
   color: #d63a3a;
 }
 
-.odl-pl-dl {
-  position: fixed;
-  top: 88px;
-  right: 26px;
-  z-index: 9990;
-  padding: 10px 18px;
-  border: none;
-  border-radius: 8px;
-  background: #ff4d8d;
-  color: #fff;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  box-shadow: 0 6px 18px rgba(255, 77, 141, .35);
-}
-
 /* 「已下载」标记，挂在应用自己歌单页的 .track-title 里。
    那边的歌名是浅色、徽章是描边风格，所以用同一种视觉语言：细边框、
    小字号、紧挨着 VIP/SQ/MV 那一排，不额外抢眼。 */
@@ -239,10 +223,6 @@
   white-space: nowrap;
   vertical-align: middle;
   pointer-events: none;
-}
-
-.odl-pl-dl:hover {
-  opacity: .88;
 }
 
 .odl-status.odl-ok {

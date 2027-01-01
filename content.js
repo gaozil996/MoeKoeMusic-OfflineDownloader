@@ -98,7 +98,8 @@
     var full = path + (qs ? (path.indexOf('?') >= 0 ? '&' : '?') + qs : '');
     var resp;
     if (window.__kgFetch) {
-      resp = await window.__kgFetch(full);
+      var auth = getAuthHeaders();
+      resp = await window.__kgFetch(full, auth.Authorization ? { headers: auth } : undefined);
     } else {
       var url = new URL(path, getApiBase());
       Object.keys(params).forEach(function (k) {
@@ -328,42 +329,19 @@
     return loadSaveDir();
   }
 
-  var nhSeq = 0;
-
-  var live = { on: false, received: 0, total: 0, percent: 0, name: '' };
+  var ODL_HOST_PORTS = [57931, 57932, 57933, 57934, 57935, 57936, 57937, 57938, 57939, 57940];
+  var ODL_HOST_TOKEN = 'odl-host-8f4d2c91';
+  var hostPort = 0;
+  var activeDownloads = {};
   var nhDiag = [];
 
   chrome.runtime.onMessage.addListener(function (request) {
     if (!request) return;
-
     if (request.type === 'odl-nh-diag') {
       nhDiag = request.lines || [];
       renderDiag();
-      return;
     }
-
-    if (request.type !== 'odl-nh-progress') return;
-    var p = request.payload || {};
-
-    if (p.event === 'start') {
-      live.on = true; live.received = 0; live.total = 0; live.percent = 0;
-      renderLiveProgress();
-      return;
-    }
-    if (p.event !== 'progress') return;
-
-    // 进度同时给「等回包的 promise」续命
-    var cb = nhPending[p.id];
-    if (cb) cb();
-
-    live.on = true;
-    live.received = p.received || 0;
-    live.total = p.total || 0;
-    live.percent = p.percent || 0;
-    renderLiveProgress();
   });
-
-  var nhPending = {};
 
   function renderDiag() {
     var el = document.getElementById('odl-diag');
@@ -375,105 +353,219 @@
     }).join('');
   }
 
-  function renderLiveProgress() {
-    if (!live.on) return;
-    var bar = document.getElementById('odl-bar-in');
-    var txt = document.getElementById('odl-progress-txt');
-    if (!bar || !txt) return;
-    var wrap = document.getElementById('odl-progress');
-    if (wrap) wrap.classList.remove('odl-hidden');
-
-    var base = batch.total ? (batch.done / batch.total * 100) : 0;
-    var within = live.total ? (live.received / live.total * 100) : 0;
-    var pct = batch.total ? Math.min(100, base + (within / batch.total)) : within;
-
-    bar.style.width = pct.toFixed(1) + '%';
-    var mb = (live.received / 1048576).toFixed(2);
-    var totalTxt = live.total ? (' / ' + (live.total / 1048576).toFixed(1) + ' MB') : ' MB';
-    txt.textContent = '第 ' + (batch.done + 1) + ' / ' + batch.total + ' 首 · ' + mb + totalTxt
-      + (batch.fails.length ? ' · 失败 ' + batch.fails.length : '');
+  function hostUrl(port, path) {
+    return 'http://127.0.0.1:' + port + path;
   }
 
-  // status 走 6 秒就够；download 由 bridge 侧 20 秒静默看门狗负责，
-  // 这里只兜一个总超时防止 promise 永远挂着。
-  function nhCall(action, payload, totalMs) {
-    nhSeq += 1;
-    var id = 'r' + Date.now().toString(36) + '_' + nhSeq;
-    if (payload) payload.__id = id;
-
+  // The extension bridge page does not get Electron's preload in MoeKoe
+  // 1.7.x, so window.electronAPI is missing there and chrome.runtime calls
+  // never reach the native host. Talk to the host over loopback HTTP
+  // instead: it is always reachable from the page and supports streaming.
+  function pingHostPort(port, timeoutMs) {
     return new Promise(function (resolve) {
-      var settled = false;
-      var hard = setTimeout(function () {
-        if (settled) return;
-        settled = true;
-        delete nhPending[id];
-        resolve({
-          ok: false,
-          msg: action === 'download'
-            ? '本地程序超过 ' + Math.round((totalMs || 600000) / 1000) + ' 秒仍未返回'
-            : '本地程序无响应',
-          path: '', bytes: 0
-        });
-      }, totalMs || 600000);
-
-      try {
-        chrome.runtime.sendMessage({ type: 'odl-nh', action: action, payload: payload }, function (resp) {
-          if (settled) return;
-          settled = true;
-          clearTimeout(hard);
-          delete nhPending[id];
-          if (chrome.runtime.lastError) {
-            resolve({ ok: false, msg: '本地程序未就绪: ' + chrome.runtime.lastError.message });
-            return;
-          }
-          resolve(resp || { ok: false, msg: '本地程序无响应' });
-        });
-      } catch (e) {
-        if (settled) return;
-        settled = true;
-        clearTimeout(hard);
-        delete nhPending[id];
-        resolve({ ok: false, msg: '本地程序调用失败: ' + e.message });
+      var ctl = null, timer = null, done = false;
+      function finish(v) {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        resolve(v);
       }
+      try { ctl = new AbortController(); } catch (e) {}
+      timer = setTimeout(function () {
+        try { if (ctl) ctl.abort(); } catch (e) {}
+        finish(null);
+      }, timeoutMs || 600);
+      try {
+        fetch(hostUrl(port, '/ping'), {
+          method: 'GET',
+          headers: { 'X-ODL-Token': ODL_HOST_TOKEN },
+          signal: ctl ? ctl.signal : undefined,
+          cache: 'no-store'
+        }).then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (j) { finish(j && j.ok ? j : null); })
+          .catch(function () { finish(null); });
+      } catch (e) { finish(null); }
     });
   }
 
-  // Normalise what getStatus returns.
-  //
-  // The reply nests the interesting fields: {success, host:{running,
-  // platforms:{win32:{authorized}}}}. Reading st.running straight off the top
-  // level always came back undefined, so the panel reported "待启动" even while
-  // the host was up. Accept both shapes.
-  async function nhStatus() {
-    var r = await nhCall('status', {}, 6000);
-    if (!r || !r.ok || !r.status) return null;
-    var s = r.status;
-    if (typeof s !== 'object') return null;
-    if (s.success === false) return { running: false, authorized: false, message: s.message || '本地程序不可用' };
-
-    var h = s.host && typeof s.host === 'object' ? s.host : s;
-    var plat = h.platforms && (h.platforms.win32 || h.platforms.windows);
-    var auth = s.authorized;
-    if (auth === undefined) auth = h.authorized;
-    if (auth === undefined && plat) auth = plat.authorized;
-
-    return {
-      running: (s.running !== undefined ? s.running : h.running) === true,
-      authorized: auth === undefined ? true : auth !== false,
-      message: s.message || h.message || '',
-      raw: s
-    };
+  async function findHostPort(force) {
+    if (!force && hostPort) {
+      var cur = await pingHostPort(hostPort, 500);
+      if (cur) return hostPort;
+      hostPort = 0;
+    }
+    hostPort = 0;
+    for (var i = 0; i < ODL_HOST_PORTS.length; i++) {
+      var j = await pingHostPort(ODL_HOST_PORTS[i], 400);
+      if (j) { hostPort = ODL_HOST_PORTS[i]; return hostPort; }
+    }
+    return 0;
   }
 
-  function saveViaHost(url, filename) {
-    live.on = true;
-    live.received = 0;
-    live.total = 0;
-    live.percent = 0;
-    live.name = filename;
-    // 总超时按文件大小给：至少 2 分钟，每 10MB 再加 20 秒
-    var hardMs = Math.max(120000, 120000 + 2000 * 10);
-    return nhCall('download', { url: url, dir: saveDir(), dest: filename }, hardMs);
+  function hostPost(path, body, timeoutMs) {
+    return findHostPort(false).then(function (port) {
+      if (!port) return { ok: false, msg: '本地程序未启动' };
+      var ctl = null;
+      try { ctl = new AbortController(); } catch (e) {}
+      var timer = setTimeout(function () {
+        try { if (ctl) ctl.abort(); } catch (e) {}
+      }, timeoutMs || 15000);
+      return fetch(hostUrl(port, path), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-ODL-Token': ODL_HOST_TOKEN },
+        body: JSON.stringify(body || {}),
+        signal: ctl ? ctl.signal : undefined,
+        cache: 'no-store'
+      }).then(function (r) {
+        clearTimeout(timer);
+        return r.json();
+      }).catch(function (e) {
+        clearTimeout(timer);
+        hostPort = 0;
+        return { ok: false, msg: '本地程序连接失败: ' + (e && e.message || e) };
+      });
+    });
+  }
+
+  function renderLiveProgress() {
+    var keys = Object.keys(activeDownloads);
+    if (!keys.length) return;
+    var bar = document.getElementById('odl-bar-in');
+    var txt = document.getElementById('odl-progress-txt');
+    var wrap = document.getElementById('odl-progress');
+    if (wrap) wrap.classList.remove('odl-hidden');
+
+    var frac = 0, rec = 0, tot = 0;
+    for (var i = 0; i < keys.length; i++) {
+      var a = activeDownloads[keys[i]] || {};
+      var f = a.total > 0 ? Math.min(1, a.received / a.total) : (a.percent ? a.percent / 100 : 0);
+      frac += f;
+      rec += a.received || 0;
+      tot += a.total || 0;
+    }
+    var pct = batch.total ? Math.min(100, ((batch.done + frac) / batch.total) * 100) : (tot > 0 ? rec / tot * 100 : 0);
+    if (bar) bar.style.width = pct.toFixed(1) + '%';
+    var mb = (rec / 1048576).toFixed(2);
+    var totalTxt = tot ? (' / ' + (tot / 1048576).toFixed(1) + ' MB') : ' MB';
+    if (txt) {
+      txt.textContent = '已完成 ' + batch.done + ' / ' + batch.total + ' 首 · 并行 ' + keys.length + ' 首 · ' + mb + totalTxt
+        + (batch.skipped ? ' · 跳过 ' + batch.skipped : '')
+        + (batch.fails.length ? ' · 失败 ' + batch.fails.length : '');
+    }
+    if (ui.mode === 'single' && !batch.running) {
+      var sEl = document.getElementById('odl-status');
+      if (sEl) {
+        var avg = keys.length ? Math.round(frac / keys.length * 100) : 0;
+        sEl.textContent = '下载中 ' + avg + '% · ' + mb + totalTxt;
+        sEl.className = 'odl-status';
+      }
+    }
+  }
+
+  function nhCall(action, payload, totalMs) {
+    if (action === 'exists') {
+      return hostPost('/exists', { dir: payload && payload.dir, dest: payload && payload.dest }, totalMs || 8000);
+    }
+    if (action === 'check') {
+      return hostPost('/check', { dir: payload && payload.dir, names: payload && payload.names }, totalMs || 20000);
+    }
+    return Promise.resolve({ ok: false, msg: 'unsupported action' });
+  }
+
+  async function nhStatus() {
+    var port = await findHostPort(false);
+    if (!port) return null;
+    var j = await pingHostPort(port, 900);
+    if (!j) {
+      hostPort = 0;
+      port = await findHostPort(true);
+      if (!port) return null;
+      j = await pingHostPort(port, 900);
+      if (!j) return null;
+    }
+    return { running: true, authorized: true, raw: j };
+  }
+
+  function saveViaHost(url, filename, key) {
+    var k = key || ('dl_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7));
+    return findHostPort(false).then(function (port) {
+      if (!port) return { ok: false, msg: '本地程序未启动', path: '', bytes: 0 };
+      var ctl = null;
+      try { ctl = new AbortController(); } catch (e) {}
+      var idleTimer = null;
+      function armIdle(ms) {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(function () { try { if (ctl) ctl.abort(); } catch (e) {} }, ms);
+      }
+      function stopIdle() { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } }
+      activeDownloads[k] = { name: filename, received: 0, total: 0, percent: 0 };
+      renderLiveProgress();
+      armIdle(30000);
+      return fetch(hostUrl(port, '/download'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-ODL-Token': ODL_HOST_TOKEN },
+        body: JSON.stringify({
+          id: 'h' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7),
+          url: url,
+          dir: saveDir(),
+          dest: filename
+        }),
+        signal: ctl ? ctl.signal : undefined,
+        cache: 'no-store'
+      }).then(function (resp) {
+        if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
+        var reader = resp.body.getReader();
+        var decoder = new TextDecoder();
+        var buf = '', final = null;
+        function handleLine(line) {
+          if (!line) return;
+          var m;
+          try { m = JSON.parse(line); } catch (e) { return; }
+          if (m.event === 'start') {
+            activeDownloads[k] = { name: filename, received: 0, total: 0, percent: 0 };
+            renderLiveProgress();
+            return;
+          }
+          if (m.event === 'progress') {
+            armIdle(30000);
+            activeDownloads[k] = { name: filename, received: m.received || 0, total: m.total || 0, percent: m.percent || 0 };
+            renderLiveProgress();
+            return;
+          }
+          if (typeof m.ok === 'boolean') {
+            final = { ok: m.ok, msg: m.msg || '', path: m.path || '', bytes: m.bytes || 0 };
+          }
+        }
+        function pump() {
+          return reader.read().then(function (r) {
+            if (r.done) {
+              stopIdle();
+              if (buf.trim()) handleLine(buf.trim());
+              delete activeDownloads[k];
+              renderLiveProgress();
+              if (final) return final;
+              return { ok: false, msg: '本地程序未返回结果', path: '', bytes: 0 };
+            }
+            armIdle(30000);
+            buf += decoder.decode(r.value, { stream: true });
+            var idx;
+            while ((idx = buf.indexOf('\n')) >= 0) {
+              var ln = buf.slice(0, idx).trim();
+              buf = buf.slice(idx + 1);
+              handleLine(ln);
+            }
+            return pump();
+          });
+        }
+        return pump();
+      }).catch(function (e) {
+        stopIdle();
+        delete activeDownloads[k];
+        renderLiveProgress();
+        hostPort = 0;
+        return { ok: false, msg: '本地程序连接失败: ' + (e && e.message || e), path: '', bytes: 0 };
+      });
+    });
   }
 
   // Is "skip what is already on disk" ticked? Un-ticking it is the only way to
@@ -493,7 +585,7 @@
   //
   // Re-fetching at a different bitrate is what the skip checkbox is for.
   async function alreadySaved(song) {
-    var name = sanitize(song.author + ' - ' + song.name);
+    var name = sanitize(song.author + ' - ' + nameTitle(song.name, song.author));
     try {
       var r = await nhCall('exists', { dir: saveDir(), dest: name }, 8000);
       return !!(r && r.ok && r.exists);
@@ -507,28 +599,35 @@
   // folder in one reply was worse: the reply is ~17 KB of CJK and never
   // arrives, so it just times out. Batches of 24 keep every message small and
   // turn the whole playlist into a handful of round trips.
-  var CHECK_BATCH = 24;
+  var CHECK_BATCH = 200;
   var onDisk = {};        // filename -> true, lowercase
   var onDiskBusy = null;
 
   function indexNames(songs) {
     var names = [];
     for (var i = 0; i < songs.length; i++) {
-      names.push(sanitize(songs[i].author + ' - ' + songs[i].name));
+      names.push(sanitize(songs[i].author + ' - ' + nameTitle(songs[i].name, songs[i].author)));
     }
     return names;
   }
 
   function refreshOnDisk(songs) {
-    if (onDiskBusy) return onDiskBusy;
     var names = indexNames(songs);
+    var dir = saveDir();
+    var chunks = [];
+    for (var off = 0; off < names.length; off += CHECK_BATCH) {
+      chunks.push(names.slice(off, off + CHECK_BATCH));
+    }
     onDiskBusy = (async function () {
       var set = {};
       try {
-        for (var off = 0; off < names.length; off += CHECK_BATCH) {
-          var part = names.slice(off, off + CHECK_BATCH);
-          var r = await nhCall('check', { dir: saveDir(), names: part }, 20000);
+        var results = await Promise.all(chunks.map(function (part) {
+          return nhCall('check', { dir: dir, names: part }, 20000);
+        }));
+        for (var c = 0; c < results.length; c++) {
+          var r = results[c];
           if (!r || !r.ok || !r.have) continue;
+          var part = chunks[c];
           for (var k = 0; k < r.have.length; k++) {
             var idx = r.have[k];
             if (typeof idx === 'number' && part[idx]) set[part[idx].toLowerCase()] = true;
@@ -544,7 +643,7 @@
 
   function inDirIndex(set, song) {
     if (!set) return false;
-    return set[sanitize(song.author + ' - ' + song.name).toLowerCase()] === true;
+    return set[sanitize(song.author + ' - ' + nameTitle(song.name, song.author)).toLowerCase()] === true;
   }
 
   function detectRoute() {
@@ -580,7 +679,7 @@
     return [];
   }
 
-  var PAGE_SIZE = 60;
+  var PAGE_SIZE = 500;
 
   function myUid() {
     try {
@@ -597,33 +696,49 @@
   }
 
   async function fetchSongsById(id) {
-    var all = [];
-    var total = null;
-    var lastErr = null;
-
-    for (var page = 1; page <= 40; page++) {
-      var r;
-      try {
-        r = await apiGet('/playlist/track/all', { id: id, page: page, pagesize: PAGE_SIZE });
-      } catch (e) {
-        lastErr = e;
-        break;
-      }
-      if (r.status !== 1) {
-        lastErr = new Error('status=' + r.status + ' code=' + r.error_code + ' ' + (r.errmsg || ''));
-        break;
-      }
-      var data = r.data || {};
-      if (total === null && typeof data.count === 'number') total = data.count;
-      var arr = Array.isArray(data.songs) ? data.songs : extractSongs(r);
-      if (!arr.length) break;
-      all = all.concat(arr);
-      if (total !== null && all.length >= total) break;
-      if (!total && arr.length < PAGE_SIZE) break;
-      await sleep(120);
+    var r;
+    try {
+      r = await apiGet('/playlist/track/all', { id: id, page: 1, pagesize: PAGE_SIZE });
+    } catch (e) { throw e; }
+    if (r.status !== 1) {
+      throw new Error('status=' + r.status + ' code=' + r.error_code + ' ' + (r.errmsg || ''));
     }
+    var data = r.data || {};
+    var total = typeof data.count === 'number' ? data.count : null;
+    var all = Array.isArray(data.songs) ? data.songs : extractSongs(r);
+    if (!all.length) return all;
 
-    if (!all.length && lastErr) throw lastErr;
+    if (total !== null && total > all.length) {
+      var pages = Math.min(40, Math.ceil(total / PAGE_SIZE));
+      var reqs = [];
+      for (var p = 2; p <= pages; p++) {
+        reqs.push(apiGet('/playlist/track/all', { id: id, page: p, pagesize: PAGE_SIZE }).catch(function (e) {
+          return { status: -1, error: e };
+        }));
+      }
+      var results = await Promise.all(reqs);
+      for (var i = 0; i < results.length; i++) {
+        var rr = results[i];
+        if (!rr || rr.status !== 1) {
+          log('补页失败', i + 2, rr && (rr.errmsg || (rr.error && rr.error.message) || rr.status));
+          continue;
+        }
+        var dd = rr.data || {};
+        var arr = Array.isArray(dd.songs) ? dd.songs : extractSongs(rr);
+        if (arr.length) all = all.concat(arr);
+      }
+    } else if (total === null && all.length >= PAGE_SIZE) {
+      // Some list shapes omit count; keep pulling until a short page.
+      for (var page = 2; page <= 40; page++) {
+        var nr = await apiGet('/playlist/track/all', { id: id, page: page, pagesize: PAGE_SIZE });
+        if (!nr || nr.status !== 1) break;
+        var nd = nr.data || {};
+        var na = Array.isArray(nd.songs) ? nd.songs : extractSongs(nr);
+        if (!na.length) break;
+        all = all.concat(na);
+        if (na.length < PAGE_SIZE) break;
+      }
+    }
     return all;
   }
 
@@ -1107,7 +1222,7 @@
       var songs = await fetchPlaylistSongs();
       batch.songs = songs.map(function (raw) {
         var s = songInfo(raw);
-        return { hash: s.hash, name: s.title, author: s.artist, cover: s.img, goods: s.goods || [] };
+        return { hash: s.hash, name: nameTitle(s.title, s.artist), author: s.artist, cover: s.img, goods: s.goods || [] };
       }).filter(function (s) { return !!s.hash; });
 
       // Entries with no hash are not a bug on our side. Kugou returns them as
@@ -1224,8 +1339,9 @@
     var bar = document.getElementById('odl-bar-in');
     var txt = document.getElementById('odl-progress-txt');
     if (!wrap || !bar || !txt) return;
-    wrap.classList.toggle('odl-hidden', !batch.running && batch.done === 0);
-    if (batch.running && live.on) { renderLiveProgress(); return; }
+    var hasActive = Object.keys(activeDownloads).length > 0;
+    wrap.classList.toggle('odl-hidden', !batch.running && batch.done === 0 && !hasActive);
+    if (batch.running && hasActive) { renderLiveProgress(); return; }
     var pct = batch.total ? Math.round(batch.done / batch.total * 100) : 0;
     bar.style.width = pct + '%';
     txt.textContent = batch.done + ' / ' + batch.total +
@@ -1259,10 +1375,10 @@
       setStatus('解析地址…');
       var r = await resolvePlayUrl(s.hash, s.goods);
       var ext = extFromUrl(r.url, extForQuality(ui.quality));
-      var fname = sanitize(s.artist + ' - ' + s.title) + '.' + ext;
+      var fname = sanitize(s.artist + ' - ' + nameTitle(s.title, s.artist)) + '.' + ext;
 
       setStatus('写入 ' + saveDir() + ' …');
-      var res = await saveViaHost(r.url, fname);
+      var res = await saveViaHost(r.url, fname, 'single');
       if (!res || !res.ok) {
         setStatus('写入失败：' + (res && res.msg ? res.msg : '本地程序未授权'), 'err');
         return;
@@ -1310,53 +1426,68 @@
     renderFails();
     setStatus('批量下载开始（' + ui.quality + '）', '', 'odl-status2');
 
-    for (var i = 0; i < list.length; i++) {
-      if (batch.stopFlag) {
-        setStatus('已停止，完成 ' + batch.done + ' / ' + batch.total, 'err', 'odl-status2');
-        break;
-      }
-      var s = list[i];
-      setStatus('[' + (i + 1) + '/' + list.length + '] ' + s.author + ' - ' + s.name, '', 'odl-status2');
-
-      // Already on disk from an earlier run? The host checks the folder itself.
-      // Re-running a batch must not re-download gigabytes the user already
-      // has, and a browser-side index is not trustworthy enough for that.
-      if (skipExisting && (await alreadySaved(s))) {
-        batch.skipped++;
+    if (skipExisting) {
+      await refreshOnDisk(list);
+    }
+    var cursor = 0;
+    var BATCH_WORKERS = 4;
+    function batchStatus() {
+      if (!batch.running) return;
+      setStatus('并行下载中 · 已完成 ' + batch.done + ' / ' + batch.total + ' 首' +
+        (batch.fails.length ? ' · 失败 ' + batch.fails.length : ''), '', 'odl-status2');
+    }
+    batchStatus();
+    async function worker() {
+      while (true) {
+        if (batch.stopFlag) return;
+        var idx = cursor++;
+        if (idx >= list.length) return;
+        var s = list[idx];
+        if (skipExisting && inDirIndex(onDisk, s)) {
+          batch.skipped++;
+          batch.done++;
+          updateProgress();
+          renderLiveProgress();
+          batchStatus();
+          continue;
+        }
+        try {
+          var r = await resolvePlayUrl(s.hash, s.goods);
+          if (batch.stopFlag) return;
+          var ext = extFromUrl(r.url, extForQuality(ui.quality));
+          var fname = sanitize(s.author + ' - ' + nameTitle(s.name, s.author)) + '.' + ext;
+          var res = await saveViaHost(r.url, fname, s.hash);
+          if (!res || !res.ok) throw new Error(res && res.msg ? res.msg : '本地程序写入失败');
+          batch.bytes += res.bytes;
+          // A track that just landed is on disk now; mark it so the row flips
+          // as soon as the run finishes instead of staying unmarked.
+          batch.saved[s.hash] = true;
+          onDisk[sanitize(s.author + ' - ' + nameTitle(s.name, s.author)).toLowerCase()] = true;
+          try {
+            if (window.__odlLocalIndex) {
+              window.__odlLocalIndex({ hash: s.hash, name: s.name, author: s.author }, fname);
+            }
+          } catch (e2) {}
+          log('批量完成', res.path, res.bytes);
+        } catch (e) {
+          batch.fails.push(s.name + ' - ' + e.message);
+          // A track the server refuses to serve will refuse again. Keep it out
+          // of the retry list so the button only offers things that can work.
+          if (!e.noRetry) batch.failHashes.push(s.hash);
+          else batch.blockedCount++;
+          warn('批量失败', s.name, e.message);
+          renderFails();
+        }
         batch.done++;
         updateProgress();
-        continue;
+        renderLiveProgress();
+        batchStatus();
       }
-
-      try {
-        var r = await resolvePlayUrl(s.hash, s.goods);
-        var ext = extFromUrl(r.url, extForQuality(ui.quality));
-        var fname = sanitize(s.author + ' - ' + s.name) + '.' + ext;
-        var res = await saveViaHost(r.url, fname);
-        if (!res || !res.ok) throw new Error(res && res.msg ? res.msg : '本地程序写入失败');
-        batch.bytes += res.bytes;
-        // A track that just landed is on disk now; mark it so the row flips
-        // as soon as the run finishes instead of staying unmarked.
-        batch.saved[s.hash] = true;
-        try {
-          if (window.__odlLocalIndex) {
-            window.__odlLocalIndex({ hash: s.hash, name: s.name, author: s.author }, fname);
-          }
-        } catch (e2) {}
-        log('批量完成', res.path, res.bytes);
-      } catch (e) {
-        batch.fails.push(s.name + ' - ' + e.message);
-        // A track the server refuses to serve will refuse again. Keep it out
-        // of the retry list so the button only offers things that can work.
-        if (!e.noRetry) batch.failHashes.push(s.hash);
-        else batch.blockedCount++;
-        warn('批量失败', s.name, e.message);
-        renderFails();
-      }
-      batch.done++;
-      updateProgress();
-      await sleep(600);
     }
+    var workerCount = Math.min(BATCH_WORKERS, list.length);
+    var workers = [];
+    for (var w = 0; w < workerCount; w++) workers.push(worker());
+    await Promise.all(workers);
 
     batch.running = false;
     // Freshly written files belong in the cached index, otherwise a second run
@@ -1371,6 +1502,8 @@
       if (batch.blockedCount) msg += ' · 无权限 ' + batch.blockedCount;
       if (batch.failHashes.length) msg += ' · 失败 ' + batch.failHashes.length;
       setStatus(msg, (batch.blockedCount || batch.failHashes.length) ? 'err' : 'ok', 'odl-status2');
+    } else {
+      setStatus('已停止，完成 ' + batch.done + ' / ' + batch.total, 'err', 'odl-status2');
     }
 
     // Keep the failures around across a restart. They are the only record of
@@ -1444,7 +1577,21 @@
       if (seen === need) { cut = i + 1; break; }
     }
     if (!cut) return t;
-    return t.slice(cut).replace(/^[\s\-_、,，&·:：]+/, '');
+    return t.slice(cut).replace(/^[\s\-_、,，&·:：）)\]】》」』”’]+/, '');
+  }
+
+  // The playlist API returns "歌手 - 歌名" in its name field while the
+  // player's current_song only carries the bare title. Without stripping the
+  // redundant artist a batch file becomes "歌手 - 歌手 - 歌名", which no longer
+  // matches a single download or the playlist's 已下载 badge.
+  function nameTitle(title, artist) {
+    var t = String(title == null ? '' : title);
+    var stripped = plStripArtist(t, artist);
+    if (stripped === t && artist) {
+      var first = String(artist).split(/[\/、,&]/)[0].trim();
+      if (first && first !== artist) stripped = plStripArtist(t, first);
+    }
+    return stripped || t;
   }
 
   // Build the mark table once per playlist: pull the tracks, then ask the host
@@ -1532,36 +1679,6 @@
     }
   }
 
-  function injectPlaylistDownloadButton() {
-    if (!isMainPlayer()) return;
-    var r = detectRoute();
-    if (!r.isPlaylistDetail) return;
-    if (document.getElementById('odl-pl-dl-btn')) return;
-    var btn = document.createElement('button');
-    btn.id = 'odl-pl-dl-btn';
-    btn.className = 'odl-pl-dl';
-    btn.textContent = '⤓ 离线下载本歌单';
-    var batchBtn = document.querySelector('.batch-action-btn');
-    if (batchBtn && batchBtn.parentElement) {
-      btn.style.cssText = 'margin-left:16px; padding:9px 16px; border:none; border-radius:7px; background:#ff4d8d; color:#fff; font-size:13px; font-weight:600; cursor:pointer; white-space:nowrap; vertical-align:middle;';
-      batchBtn.parentElement.appendChild(btn);
-    } else {
-      btn.style.cssText = 'position:fixed; top:88px; right:26px; z-index:9990; padding:10px 18px; border:none; border-radius:8px; background:#ff4d8d; color:#fff; font-size:13px; font-weight:600; cursor:pointer; box-shadow:0 6px 18px rgba(255,77,141,.35);';
-      document.body.appendChild(btn);
-    }
-    btn.addEventListener('click', function (e) {
-      e.preventDefault();
-      e.stopPropagation();
-      ui.mode = 'batch';
-      saveState();
-      renderMode();
-      var panel = document.getElementById('odl-panel');
-      if (panel) panel.classList.remove('odl-hidden');
-      refreshContext();
-      pullPlaylist();
-    });
-  }
-
   function init() {
     loadState();
     buildUI();
@@ -1602,7 +1719,6 @@
     var HOOKS = [
       ['界面', buildUI],
       ['当前歌曲', renderSong],
-      ['歌单按钮', injectPlaylistDownloadButton],
       ['宿主状态', refreshHostFlag],
       ['已下载表', loadPlaylistMarks],
       ['已下载标记', paintPlaylistMarks]

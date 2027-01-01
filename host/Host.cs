@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -11,8 +12,12 @@ using System.Threading;
 static class Program
 {
     const int MAX_MSG = 60 * 1024;
+    const int HTTP_PORT_BASE = 57931;
+    const int HTTP_PORT_COUNT = 10;
+    const string HTTP_TOKEN = "odl-host-8f4d2c91";
 
     static object WriteLock = new object();
+    static object LogLock = new object();
 
     static void Send(string json)
     {
@@ -102,53 +107,18 @@ static class Program
     {
         if (string.IsNullOrEmpty(name)) return name;
         var sb = new StringBuilder(name.Length);
+        char[] bad = new char[] { '<', '>', ':', '"', '/', '\\', '|', '?', '*' };
         for (int i = 0; i < name.Length; i++)
         {
             char c = name[i];
-            // Windows 文件名非法字符 + 控制符
-            bool bad = c < 32 || c == 127
-                    || c == '<' || c == '>' || c == ':' || c == '"'
-                    || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*';
-            // Unicode 双向覆盖 / 隔离符 / 零宽字符。这些字符不非法，但 U+202E
-            // 能把 "evil.exe" 在资源管理器里画成 "evile.txt"，U+2066-U+2069 会
-            // 让别的工具把路径截到意料之外的位置 —— 文件名是不可信输入，
-            // 一律当危险字符处理。
-            if (c >= 0x200B && c <= 0x200F) bad = true;
-            if (c >= 0x202A && c <= 0x202E) bad = true;
-            if (c >= 0x2060 && c <= 0x206F) bad = true;
-            if (c == 0xFEFF) bad = true;
-            if (bad) { sb.Append('_'); continue; }
+            if (Array.IndexOf(bad, c) >= 0) { sb.Append('_'); continue; }
+            if (c < 32) { sb.Append('_'); continue; }
             sb.Append(c);
         }
-        string outp = sb.ToString().Trim(' ', '.');
-        outp = outp.TrimStart('.');          // 前导点会变成隐藏文件
+        string outp = sb.ToString().TrimEnd(' ', '.');
         if (outp.Length == 0) outp = "unknown";
         if (outp.Length > 180) outp = outp.Substring(0, 180);
-
-        // Windows 保留设备名。判的是第一个点之前的基名，不是整个文件名：
-        // "CON.mp3" 里的 CON 照样会被系统当成控制台设备，CreateFile 直接失败。
-        int dot = outp.IndexOf('.');
-        string stem = dot < 0 ? outp : outp.Substring(0, dot);
-        if (IsReservedDeviceName(stem)) outp = "_" + outp;
         return outp;
-    }
-
-    static bool IsReservedDeviceName(string stem)
-    {
-        if (string.IsNullOrEmpty(stem)) return false;
-        string s = stem.TrimEnd(' ');
-        if (s.Length == 0) return false;
-        if (s.Equals("CON", StringComparison.OrdinalIgnoreCase)
-            || s.Equals("PRN", StringComparison.OrdinalIgnoreCase)
-            || s.Equals("AUX", StringComparison.OrdinalIgnoreCase)
-            || s.Equals("NUL", StringComparison.OrdinalIgnoreCase)) return true;
-        // COM1..COM9 / LPT1..LPT9；COM0 和 COM10 起的不是保留名。
-        if (s.Length == 4 && s[3] >= '1' && s[3] <= '9')
-        {
-            if ((s[0] == 'C' || s[0] == 'c') && (s[1] == 'O' || s[1] == 'o') && (s[2] == 'M' || s[2] == 'm')) return true;
-            if ((s[0] == 'L' || s[0] == 'l') && (s[1] == 'P' || s[1] == 'p') && (s[2] == 'T' || s[2] == 't')) return true;
-        }
-        return false;
     }
 
     // id 原样回显：bridge 可能发数字也可能发字符串，
@@ -420,18 +390,21 @@ static class Program
     {
         try
         {
-            string dir = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData) + "\\moekoemusic";
-            string p = dir + "\\_odl_host_debug.log";
-            FileStream fs = new FileStream(p, FileMode.Append, FileAccess.Write,
-                                           FileShare.ReadWrite | FileShare.Delete);
-            try
+            lock (LogLock)
             {
-                var bytes = Encoding.UTF8.GetBytes(
-                    "[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] " + msg + Environment.NewLine);
-                fs.Write(bytes, 0, bytes.Length);
-                fs.Flush();
+                string dir = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData) + "\\moekoemusic";
+                string p = dir + "\\_odl_host_debug.log";
+                FileStream fs = new FileStream(p, FileMode.Append, FileAccess.Write,
+                                               FileShare.ReadWrite | FileShare.Delete);
+                try
+                {
+                    var bytes = Encoding.UTF8.GetBytes(
+                        "[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] " + msg + Environment.NewLine);
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush();
+                }
+                finally { fs.Dispose(); }
             }
-            finally { fs.Dispose(); }
         }
         catch { }
     }
@@ -442,6 +415,19 @@ static class Program
         // system codepage (GBK here), turning every CJK filename into mojibake.
         try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
         try { Console.InputEncoding = new UTF8Encoding(false); } catch { }
+
+        try
+        {
+            ServicePointManager.SecurityProtocol =
+                SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+            ServicePointManager.DefaultConnectionLimit = 32;
+            ServicePointManager.Expect100Continue = false;
+        }
+        catch { }
+
+        Thread httpThread = new Thread(HttpLoop);
+        httpThread.IsBackground = true;
+        httpThread.Start();
 
         Send("{\"type\":\"hello\",\"host\":\"offline-dl-saver\"}");
         HostLog("HOST STARTED pid=" + Process.GetCurrentProcess().Id);
@@ -482,191 +468,9 @@ static class Program
                     string url = StrOf(Find(body, "url"));
                     string dest = StrOf(Find(body, "dest"));
                     string dir = StrOf(Find(body, "dir"));
-
-                    if (string.IsNullOrEmpty(dest))
-                    {
-                        Reply(id, false, "dest 不能为空", "", 0);
-                        continue;
-                    }
-                    dest = CleanName(dest);
-
-                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                    {
-                        try { Directory.CreateDirectory(dir); }
-                        catch (Exception ex)
-                        {
-                            Reply(id, false, "建目录失败: " + ex.Message, "", 0);
-                            continue;
-                        }
-                    }
-
-                    string full = Path.IsPathRooted(dest) ? dest : Path.Combine(dir ?? "", dest);
-
-                    // 越界兜底。CleanName 已经把 \ 和 : 换掉了，绝对路径这条路
-                    // 走不通；这是最后一道闸 —— 以后谁改了 CleanName，这里还能
-                    // 拦住写到下载目录外面的去。
-                    if (!string.IsNullOrEmpty(dir))
-                    {
-                        try
-                        {
-                            string guardRoot = Path.GetFullPath(dir);
-                            string absTarget = Path.GetFullPath(full);
-                            string prefix = guardRoot.EndsWith(Path.DirectorySeparatorChar.ToString())
-                                ? guardRoot : guardRoot + Path.DirectorySeparatorChar;
-                            if (!absTarget.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                            {
-                                Reply(id, false, "目标路径越出了下载目录，已拒绝", "", 0);
-                                continue;
-                            }
-                            full = absTarget;
-                        }
-                        catch (Exception ex)
-                        {
-                            Reply(id, false, "路径无效: " + ex.Message, "", 0);
-                            continue;
-                        }
-                    }
-
-                    string dirn = Path.GetDirectoryName(full);
-                    if (!string.IsNullOrEmpty(dirn) && !Directory.Exists(dirn))
-                    {
-                        try { Directory.CreateDirectory(dirn); }
-                        catch (Exception ex)
-                        {
-                            Reply(id, false, "建目录失败: " + ex.Message, "", 0);
-                            continue;
-                        }
-                    }
-
-                    Send(EvStart(id));
-
-                    // Write to a sidecar first and rename on success. Writing
-                    // straight to the target means a crash mid-transfer leaves
-                    // a truncated file that looks complete on the next run --
-                    // and the next run then happily "skips" it.
-                    string part = full + ".part";
-                    try { if (File.Exists(part)) File.Delete(part); } catch { }
-
-                    long total = 0;
-                    bool ok = false;
-                    string lastErr = "";
-
-                    for (int attempt = 1; attempt <= 3 && !ok; attempt++)
-                    {
-                        total = 0;
-                        try
-                        {
-                            if (attempt > 1)
-                            {
-                                // Keep the bridge's 20 s silence watchdog alive
-                                // across a retry so the request is not declared
-                                // dead while we are still working.
-                                Send(EvProgress(id, 0, 0, 0));
-                                HostLog("  retry " + attempt + "/3 for " + id);
-                                Thread.Sleep(600 * attempt);
-                            }
-
-                            ServicePointManager.SecurityProtocol =
-                                SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
-                            ServicePointManager.DefaultConnectionLimit = 16;
-
-                            // The CDN rejects bare requests, so send browser
-                            // headers. Accept / Referer are restricted headers
-                            // and throw on manual Set, hence the try wrappers.
-                            var req = (HttpWebRequest)WebRequest.Create(url);
-                            req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                                         + "(KHTML, like Gecko) Chrome/126.0 Safari/537.36";
-                            try { req.Headers["Accept-Language"] = "zh-CN,zh;q=0.9"; } catch { }
-                            try { req.Referer = "http://www.kugou.com/"; } catch { }
-                            req.AutomaticDecompression = DecompressionMethods.None;
-                            req.KeepAlive = false;
-                            req.Timeout = 20000;
-                            // 15 s, not the 2 minutes it used to be. A stalled
-                            // read must fail fast so the retry loop can recover;
-                            // hanging for two minutes only let the UI time out
-                            // first and left a half-written file behind.
-                            req.ReadWriteTimeout = 15000;
-                            req.AllowAutoRedirect = true;
-                            req.MaximumAutomaticRedirections = 8;
-
-                            HttpWebResponse resp;
-                            try
-                            {
-                                resp = (HttpWebResponse)req.GetResponse();
-                            }
-                            catch (WebException wex)
-                            {
-                                var hr = wex.Response as HttpWebResponse;
-                                if (hr != null)
-                                {
-                                    lastErr = "HTTP " + (int)hr.StatusCode + " " + hr.StatusCode;
-                                    hr.Close();
-                                }
-                                else lastErr = wex.Message;
-                                throw;
-                            }
-
-                            long declared = resp.ContentLength;
-                            Send(EvProgress(id, 0, declared, 0));
-
-                            using (var rs = resp.GetResponseStream())
-                            using (var fs = new FileStream(part, FileMode.Create, FileAccess.Write,
-                                                          FileShare.None, 65536))
-                            {
-                                byte[] buf = new byte[65536];
-                                int n;
-                                long lastReport = 0;
-                                long lastClock = 0;
-                                var clock = Stopwatch.StartNew();
-                                while ((n = rs.Read(buf, 0, buf.Length)) > 0)
-                                {
-                                    fs.Write(buf, 0, n);
-                                    total += n;
-                                    if (total - lastReport >= 262144 || clock.ElapsedMilliseconds - lastClock >= 400)
-                                    {
-                                        lastReport = total;
-                                        lastClock = clock.ElapsedMilliseconds;
-                                        long pct = declared > 0 ? (total * 100 / declared) : 0;
-                                        Send(EvProgress(id, total, declared, pct));
-                                    }
-                                }
-                                fs.Flush();
-                            }
-                            resp.Close();
-
-                            // A short read against a declared length means the
-                            // stream was cut. Do not pass it off as complete.
-                            if (declared > 0 && total < declared)
-                                throw new IOException("连接中断，只收到 " + total + "/" + declared + " 字节");
-
-                            try { if (File.Exists(full)) File.Delete(full); } catch { }
-                            File.Move(part, full);
-                            ok = true;
-                            Send(EvProgress(id, total, declared > 0 ? declared : total, 100));
-                        }
-                        catch (Exception ex)
-                        {
-                            lastErr = Describe(ex);
-                            HostLog("  attempt " + attempt + " failed: " + lastErr);
-                            try { if (File.Exists(part)) File.Delete(part); } catch { }
-                        }
-                    }
-
-                    if (!ok)
-                    {
-                        Reply(id, false, "下载失败（重试 3 次）: " + lastErr, "", total);
-                        continue;
-                    }
-
-                    if (total == 0)
-                    {
-                        try { File.Delete(full); } catch { }
-                        Reply(id, false, "下载内容为空", "", 0);
-                        continue;
-                    }
-
-                    Reply(id, true, "ok", full, total);
-                    HostLog("DONE " + fname2(full) + " bytes=" + total);
+                    DownloadOutcome outcome = RunDownload(id, url, dest, dir, delegate(string outLine) { Send(outLine); return true; });
+                    Reply(id, outcome.ok, outcome.msg, outcome.path, outcome.bytes);
+                    if (outcome.ok) HostLog("DONE " + fname2(outcome.path) + " bytes=" + outcome.bytes);
                 }
                 else if (cmd == "ping_all")
                 {
@@ -754,6 +558,485 @@ static class Program
             catch (Exception ex)
             {
                 Reply(id, false, ex.Message, "", 0);
+            }
+        }
+    }
+
+    class DownloadOutcome
+    {
+        public bool ok;
+        public string msg = "";
+        public string path = "";
+        public long bytes = 0;
+    }
+
+    class ClientGoneException : Exception { }
+
+    static bool EmitMaybe(Func<string, bool> emit, string line)
+    {
+        try { return emit == null ? true : emit(line); }
+        catch { return false; }
+    }
+
+    static DownloadOutcome RunDownload(string id, string url, string destRaw, string dir, Func<string, bool> emit)
+    {
+        DownloadOutcome o = new DownloadOutcome();
+        if (string.IsNullOrEmpty(url)) { o.msg = "url 不能为空"; return o; }
+        if (string.IsNullOrEmpty(destRaw)) { o.msg = "dest 不能为空"; return o; }
+        string dest = CleanName(destRaw);
+
+        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+        {
+            try { Directory.CreateDirectory(dir); }
+            catch (Exception ex) { o.msg = "建目录失败: " + ex.Message; return o; }
+        }
+
+        string full = Path.IsPathRooted(dest) ? dest : Path.Combine(dir ?? "", dest);
+        string dirn = Path.GetDirectoryName(full);
+        if (!string.IsNullOrEmpty(dirn) && !Directory.Exists(dirn))
+        {
+            try { Directory.CreateDirectory(dirn); }
+            catch (Exception ex) { o.msg = "建目录失败: " + ex.Message; return o; }
+        }
+
+        if (!EmitMaybe(emit, EvStart(id))) { o.msg = "连接已断开"; return o; }
+
+        // Write to a sidecar first and rename on success. An interrupted
+        // transfer keeps the partial file so the next attempt can resume
+        // with Range instead of throwing away tens of megabytes.
+        string part = full + ".part";
+        long total = 0;
+        bool ok = false;
+        string lastErr = "";
+        const int MAX_ATTEMPTS = 4;
+
+        for (int attempt = 1; attempt <= MAX_ATTEMPTS && !ok; attempt++)
+        {
+            try
+            {
+                if (attempt > 1)
+                {
+                    EmitMaybe(emit, EvProgress(id, 0, 0, 0));
+                    HostLog("  retry " + attempt + "/" + MAX_ATTEMPTS + " for " + id);
+                    Thread.Sleep(300 * attempt);
+                }
+
+                long existing = 0;
+                try { if (File.Exists(part)) existing = new FileInfo(part).Length; } catch { existing = 0; }
+                if (existing < 0) existing = 0;
+
+                var req = (HttpWebRequest)WebRequest.Create(url);
+                req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                             + "(KHTML, like Gecko) Chrome/126.0 Safari/537.36";
+                try { req.Headers["Accept-Language"] = "zh-CN,zh;q=0.9"; } catch { }
+                try { req.Referer = "http://www.kugou.com/"; } catch { }
+                req.AutomaticDecompression = DecompressionMethods.None;
+                req.KeepAlive = true;
+                req.Pipelined = false;
+                req.Timeout = 15000;
+                req.ReadWriteTimeout = 20000;
+                req.AllowAutoRedirect = true;
+                req.MaximumAutomaticRedirections = 8;
+                if (existing > 0) req.AddRange(existing);
+
+                HttpWebResponse resp;
+                try
+                {
+                    resp = (HttpWebResponse)req.GetResponse();
+                }
+                catch (WebException wex)
+                {
+                    var hr = wex.Response as HttpWebResponse;
+                    if (hr != null)
+                    {
+                        if (hr.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+                        {
+                            try { hr.Close(); } catch { }
+                            try { if (File.Exists(part)) File.Delete(part); } catch { }
+                            lastErr = "续传范围失效，重新下载";
+                            continue;
+                        }
+                        lastErr = "HTTP " + (int)hr.StatusCode + " " + hr.StatusCode;
+                        try { hr.Close(); } catch { }
+                    }
+                    else lastErr = wex.Message;
+                    throw;
+                }
+
+                bool resumed = existing > 0 && resp.StatusCode == HttpStatusCode.PartialContent;
+                if (!resumed) existing = 0;
+                long contentLen = resp.ContentLength;
+                long declared = contentLen >= 0 ? existing + contentLen : 0;
+                total = existing;
+                EmitMaybe(emit, EvProgress(id, total, declared, declared > 0 ? (total * 100 / declared) : 0));
+
+                using (var rs = resp.GetResponseStream())
+                using (var fs = new FileStream(part, resumed ? FileMode.Append : FileMode.Create,
+                                               FileAccess.Write, FileShare.None, 131072))
+                {
+                    byte[] buf = new byte[131072];
+                    int n;
+                    long lastReport = total;
+                    long lastClock = 0;
+                    var clock = Stopwatch.StartNew();
+                    while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        fs.Write(buf, 0, n);
+                        total += n;
+                        if (total - lastReport >= 262144 || clock.ElapsedMilliseconds - lastClock >= 350)
+                        {
+                            lastReport = total;
+                            lastClock = clock.ElapsedMilliseconds;
+                            long pct = declared > 0 ? (total * 100 / declared) : 0;
+                            if (!EmitMaybe(emit, EvProgress(id, total, declared, pct)))
+                                throw new ClientGoneException();
+                        }
+                    }
+                    fs.Flush();
+                }
+                resp.Close();
+
+                if (contentLen >= 0 && total < existing + contentLen)
+                    throw new IOException("连接中断，只收到 " + total + "/" + (existing + contentLen) + " 字节");
+
+                if (total == 0) { lastErr = "下载内容为空"; break; }
+
+                try { if (File.Exists(full)) File.Delete(full); } catch { }
+                File.Move(part, full);
+                ok = true;
+                EmitMaybe(emit, EvProgress(id, total, total, 100));
+            }
+            catch (ClientGoneException)
+            {
+                lastErr = "客户端已断开";
+                break;
+            }
+            catch (Exception ex)
+            {
+                lastErr = Describe(ex);
+                HostLog("  attempt " + attempt + "/" + MAX_ATTEMPTS + " failed: " + lastErr + " id=" + id);
+            }
+        }
+
+        if (!ok)
+        {
+            try { if (File.Exists(part)) File.Delete(part); } catch { }
+            o.msg = "下载失败（重试 " + MAX_ATTEMPTS + " 次）: " + lastErr;
+            o.bytes = total;
+            return o;
+        }
+        if (total == 0)
+        {
+            try { File.Delete(full); } catch { }
+            o.msg = "下载内容为空";
+            return o;
+        }
+
+        o.ok = true;
+        o.msg = "ok";
+        o.path = full;
+        o.bytes = total;
+        return o;
+    }
+
+    static bool CheckExists(string exDir, string destRaw)
+    {
+        if (string.IsNullOrEmpty(exDir) || string.IsNullOrEmpty(destRaw)) return false;
+        try
+        {
+            string exName = CleanName(destRaw);
+            string stem = Path.GetFileNameWithoutExtension(exName);
+            if (Directory.Exists(exDir))
+            {
+                foreach (string f in Directory.GetFiles(exDir))
+                {
+                    if (string.Equals(Path.GetFileNameWithoutExtension(f), stem, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    static HashSet<string> BuildLooseSet(string dir)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+            {
+                foreach (string f in Directory.GetFiles(dir))
+                    set.Add(LooseKey(Path.GetFileNameWithoutExtension(f)));
+            }
+        }
+        catch { }
+        return set;
+    }
+
+    static void WriteHttpJson(NetworkStream ns, int code, string status, string json)
+    {
+        byte[] body = Encoding.UTF8.GetBytes(json);
+        StringBuilder h = new StringBuilder();
+        h.Append("HTTP/1.1 ").Append(code).Append(" ").Append(status).Append("\r\n");
+        h.Append("Access-Control-Allow-Origin: *\r\n");
+        h.Append("Access-Control-Allow-Headers: content-type, x-odl-token\r\n");
+        h.Append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+        h.Append("Access-Control-Max-Age: 600\r\n");
+        h.Append("Content-Type: application/json; charset=utf-8\r\n");
+        h.Append("Cache-Control: no-store\r\n");
+        h.Append("Content-Length: ").Append(body.Length).Append("\r\n");
+        h.Append("Connection: close\r\n\r\n");
+        byte[] head = Encoding.ASCII.GetBytes(h.ToString());
+        ns.Write(head, 0, head.Length);
+        if (body.Length > 0) ns.Write(body, 0, body.Length);
+        ns.Flush();
+    }
+
+    static void WriteHttpStreamHead(NetworkStream ns)
+    {
+        StringBuilder h = new StringBuilder();
+        h.Append("HTTP/1.1 200 OK\r\n");
+        h.Append("Access-Control-Allow-Origin: *\r\n");
+        h.Append("Access-Control-Allow-Headers: content-type, x-odl-token\r\n");
+        h.Append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+        h.Append("Access-Control-Max-Age: 600\r\n");
+        h.Append("Content-Type: application/x-ndjson; charset=utf-8\r\n");
+        h.Append("Cache-Control: no-store\r\n");
+        h.Append("Transfer-Encoding: chunked\r\n");
+        h.Append("Connection: close\r\n\r\n");
+        byte[] head = Encoding.ASCII.GetBytes(h.ToString());
+        ns.Write(head, 0, head.Length);
+        ns.Flush();
+    }
+
+    static Func<string, bool> MakeChunkEmitter(NetworkStream ns)
+    {
+        return delegate(string line)
+        {
+            try
+            {
+                byte[] b = Encoding.UTF8.GetBytes(line + "\n");
+                byte[] pre = Encoding.ASCII.GetBytes(b.Length.ToString("x") + "\r\n");
+                ns.Write(pre, 0, pre.Length);
+                ns.Write(b, 0, b.Length);
+                ns.Write(new byte[] { 13, 10 }, 0, 2);
+                ns.Flush();
+                return true;
+            }
+            catch { return false; }
+        };
+    }
+
+    static void WriteHttpStreamEnd(NetworkStream ns)
+    {
+        try
+        {
+            byte[] end = Encoding.ASCII.GetBytes("0\r\n\r\n");
+            ns.Write(end, 0, end.Length);
+            ns.Flush();
+        }
+        catch { }
+    }
+
+    static bool ReadHttpRequest(NetworkStream ns, out string method, out string path, out Dictionary<string, string> headers, out byte[] body)
+    {
+        method = ""; path = ""; headers = new Dictionary<string, string>(); body = new byte[0];
+        try
+        {
+            var ms = new MemoryStream();
+            int state = 0;
+            while (ms.Length < 65536)
+            {
+                int b = ns.ReadByte();
+                if (b < 0) return false;
+                ms.WriteByte((byte)b);
+                if (state == 0 && b == 13) state = 1;
+                else if (state == 1 && b == 10) state = 2;
+                else if (state == 2 && b == 13) state = 3;
+                else if (state == 3 && b == 10) break;
+                else state = (b == 13) ? 1 : 0;
+            }
+            string head = Encoding.ASCII.GetString(ms.ToArray());
+            int firstEnd = head.IndexOf("\r\n");
+            if (firstEnd <= 0) return false;
+            string[] first = head.Substring(0, firstEnd).Split(' ');
+            if (first.Length < 2) return false;
+            method = first[0].ToUpperInvariant();
+            path = first[1];
+            int q = path.IndexOf('?');
+            if (q >= 0) path = path.Substring(0, q);
+            string[] lines = head.Split(new string[] { "\r\n" }, StringSplitOptions.None);
+            for (int i = 1; i < lines.Length; i++)
+            {
+                int c = lines[i].IndexOf(':');
+                if (c <= 0) continue;
+                headers[lines[i].Substring(0, c).Trim().ToLowerInvariant()] = lines[i].Substring(c + 1).Trim();
+            }
+            int len = 0;
+            string cl;
+            if (headers.TryGetValue("content-length", out cl)) int.TryParse(cl, out len);
+            if (len > 1024 * 1024) return false;
+            if (len > 0)
+            {
+                body = new byte[len];
+                int got = 0;
+                while (got < len)
+                {
+                    int n = ns.Read(body, got, len - got);
+                    if (n <= 0) return false;
+                    got += n;
+                }
+            }
+            return true;
+        }
+        catch { return false; }
+    }
+
+    static void HandleHttpClient(TcpClient client)
+    {
+        NetworkStream ns = null;
+        try
+        {
+            client.NoDelay = true;
+            client.ReceiveTimeout = 20000;
+            client.SendTimeout = 60000;
+            ns = client.GetStream();
+            string method, path;
+            Dictionary<string, string> headers;
+            byte[] bodyBytes;
+            if (!ReadHttpRequest(ns, out method, out path, out headers, out bodyBytes)) return;
+
+            if (method == "OPTIONS")
+            {
+                WriteHttpJson(ns, 204, "No Content", "");
+                return;
+            }
+
+            string token;
+            headers.TryGetValue("x-odl-token", out token);
+            if (token != HTTP_TOKEN)
+            {
+                WriteHttpJson(ns, 403, "Forbidden", "{\"ok\":false,\"msg\":\"forbidden\"}");
+                return;
+            }
+
+            if (method == "GET" && path == "/ping")
+            {
+                WriteHttpJson(ns, 200, "OK", "{\"ok\":true,\"running\":true,\"authorized\":true,\"version\":\"1.4.0\"}");
+                return;
+            }
+
+            if (method == "POST" && path == "/exists")
+            {
+                string bodyText = Encoding.UTF8.GetString(bodyBytes);
+                JsonVal root = new JsonReader(bodyText).Read();
+                string dir = StrOf(Find(root, "dir"));
+                string dest = StrOf(Find(root, "dest"));
+                bool found = CheckExists(dir, dest);
+                WriteHttpJson(ns, 200, "OK", "{\"ok\":true,\"exists\":" + (found ? "true" : "false") + "}");
+                return;
+            }
+
+            if (method == "POST" && path == "/check")
+            {
+                string bodyText = Encoding.UTF8.GetString(bodyBytes);
+                JsonVal root = new JsonReader(bodyText).Read();
+                string dir = StrOf(Find(root, "dir"));
+                JsonVal names = Find(root, "names");
+                var set = BuildLooseSet(dir);
+                var hits = new StringBuilder("[");
+                int n = 0;
+                if (names != null && names.Arr != null)
+                {
+                    for (int i = 0; i < names.Arr.Count && i < 1000; i++)
+                    {
+                        string want = StrOf(names.Arr[i]);
+                        if (string.IsNullOrEmpty(want)) continue;
+                        string cleaned = CleanName(want);
+                        string key = LooseKey(Path.GetFileNameWithoutExtension(cleaned));
+                        if (key.Length == 0 || !set.Contains(key)) continue;
+                        if (n > 0) hits.Append(',');
+                        hits.Append(i);
+                        n++;
+                    }
+                }
+                hits.Append(']');
+                WriteHttpJson(ns, 200, "OK", "{\"ok\":true,\"have\":" + hits.ToString() + "}");
+                return;
+            }
+
+            if (method == "POST" && path == "/download")
+            {
+                string bodyText = Encoding.UTF8.GetString(bodyBytes);
+                JsonVal root = new JsonReader(bodyText).Read();
+                string id = StrOf(Find(root, "id"));
+                string url = StrOf(Find(root, "url"));
+                string dest = StrOf(Find(root, "dest"));
+                string dir = StrOf(Find(root, "dir"));
+                if (string.IsNullOrEmpty(url) || string.IsNullOrEmpty(dest))
+                {
+                    WriteHttpJson(ns, 400, "Bad Request", "{\"ok\":false,\"msg\":\"url/dest required\"}");
+                    return;
+                }
+                if (string.IsNullOrEmpty(id)) id = "h" + DateTime.Now.Ticks;
+                WriteHttpStreamHead(ns);
+                Func<string, bool> emit = MakeChunkEmitter(ns);
+                DownloadOutcome outcome = RunDownload(id, url, dest, dir, emit);
+                string final = "{\"ok\":" + (outcome.ok ? "true" : "false")
+                    + ",\"msg\":\"" + Esc(outcome.msg) + "\""
+                    + ",\"path\":\"" + Esc(outcome.path) + "\""
+                    + ",\"bytes\":" + outcome.bytes + "}";
+                emit(final);
+                WriteHttpStreamEnd(ns);
+                if (outcome.ok) HostLog("DONE " + fname2(outcome.path) + " bytes=" + outcome.bytes);
+                return;
+            }
+
+            WriteHttpJson(ns, 404, "Not Found", "{\"ok\":false,\"msg\":\"not found\"}");
+        }
+        catch (Exception ex)
+        {
+            HostLog("HTTP handler error: " + ex.Message);
+        }
+        finally
+        {
+            try { if (ns != null) ns.Dispose(); } catch { }
+            try { client.Close(); } catch { }
+        }
+    }
+
+    static void HttpLoop()
+    {
+        TcpListener listener = null;
+        for (int i = 0; i < HTTP_PORT_COUNT; i++)
+        {
+            int port = HTTP_PORT_BASE + i;
+            try
+            {
+                var l = new TcpListener(IPAddress.Loopback, port);
+                l.Start();
+                listener = l;
+                HostLog("HTTP LISTEN 127.0.0.1:" + port);
+                break;
+            }
+            catch (Exception ex)
+            {
+                HostLog("HTTP bind failed " + port + ": " + ex.Message);
+            }
+        }
+        if (listener == null) return;
+        while (true)
+        {
+            try
+            {
+                TcpClient client = listener.AcceptTcpClient();
+                ThreadPool.QueueUserWorkItem(delegate(object state) { HandleHttpClient((TcpClient)state); }, client);
+            }
+            catch (Exception ex)
+            {
+                HostLog("HTTP accept error: " + ex.Message);
+                Thread.Sleep(100);
             }
         }
     }

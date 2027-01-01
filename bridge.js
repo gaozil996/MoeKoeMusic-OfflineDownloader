@@ -22,6 +22,11 @@
   window.__lycOpenBridge = true;
   dlog('BRIDGE LOADED pid-env ok');
 
+  if (!window.electronAPI || !window.electronAPI.nativeHost) {
+    dlog('NO NATIVE HOST IN BRIDGE PAGE; content.js uses loopback HTTP host');
+    return;
+  }
+
   function post(msg) {
     try {
       dlog('POST ' + msg.cmd + ' dest=' + (msg.dest || '') + ' url=' + String(msg.url).slice(0, 70));

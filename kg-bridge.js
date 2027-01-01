@@ -16,6 +16,38 @@
     try { window.postMessage(Object.assign({ __kgApiRes: id, ok: ok }, data), '*'); } catch (e) {}
   }
 
+  // Kugou's /song/url rejects anonymous callers with 502 error_code 20028
+  // ("本次请求需要验证"). MoeKoe's own API wrapper injects the logged-in
+  // cookie from localStorage; mirror that here so every bridged request is
+  // authenticated and returns in milliseconds instead of failing and retrying.
+  function authHeader() {
+    try {
+      var moe = JSON.parse(localStorage.getItem('MoeData') || '{}');
+      var user = moe.UserInfo || {};
+      var device = moe.Device || {};
+      var parts = [];
+      if (user.token) parts.push('token=' + user.token);
+      if (user.userid) parts.push('userid=' + user.userid);
+      if (device.dfid) parts.push('dfid=' + device.dfid);
+      if (user.t1) parts.push('t1=' + user.t1);
+      if (device.mid) parts.push('KUGOU_API_MID=' + device.mid);
+      if (device.guid) parts.push('KUGOU_API_GUID=' + device.guid);
+      if (device.serverDev) parts.push('KUGOU_API_DEV=' + device.serverDev);
+      if (device.mac) parts.push('KUGOU_API_MAC=' + device.mac);
+      return parts.length ? parts.join(';') : '';
+    } catch (e) { return ''; }
+  }
+
+  function withAuth(payload) {
+    var auth = authHeader();
+    if (!auth) return payload;
+    var p = payload && typeof payload === 'object' ? Object.assign({}, payload) : {};
+    var headers = p.headers && typeof p.headers === 'object' ? Object.assign({}, p.headers) : {};
+    if (!headers.Authorization && !headers.authorization) headers.Authorization = auth;
+    p.headers = headers;
+    return p;
+  }
+
   window.addEventListener('message', function (ev) {
     var d = ev.data;
     if (!d || d.__kgApi !== 'req') return;
@@ -24,7 +56,7 @@
 
     if (window.kugouapi && typeof window.kugouapi.request === 'function') {
       try {
-        window.kugouapi.request(d.path, d.payload).then(function (r) {
+        window.kugouapi.request(d.path, withAuth(d.payload)).then(function (r) {
           var body = (r && r.body !== undefined) ? r.body : r;
           var status = (r && typeof r.status === 'number') ? r.status : 200;
           done(true, { status: status, body: body });
